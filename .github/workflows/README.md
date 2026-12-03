@@ -225,8 +225,39 @@ BuildKit provenance attestation (the action default) and an SPDX SBOM
 attestation.
 
 AWS credentials come from an OIDC role assumption (`role-to-assume`), so the
-consumer needs no static AWS keys. Layers are cached in the GitHub Actions
-cache, scoped by `repo-name`.
+consumer needs no static AWS keys. On GitHub-hosted runners layers are cached
+in the GitHub Actions cache, scoped by `repo-name`; see
+[Layer cache on self-hosted runners](#layer-cache-on-self-hosted-runners) for
+the pool.
+
+## Runner choice
+
+The job runs on, in this order:
+
+1. the `runs-on` input, when given;
+2. the calling repository's Actions variable `mkmba_arm64_runner`, when it is
+   set and `platforms` is exactly `linux/arm64` (the variable is never used
+   for any other build);
+3. `ubuntu-26.04-arm` for exactly `linux/arm64`, `ubuntu-26.04` otherwise.
+
+A reusable workflow's `vars` are the caller's. The org's private repositories
+opt in to its pool of self-hosted arm64 runners by setting the variable to the
+pool's label; a repository without it is unaffected.
+`deploy-to-ecs.yml` (below) and `check-terraform.yml` follow the same variable.
+
+## Layer cache on self-hosted runners
+
+When the job runs on a self-hosted runner it caches layers in S3 instead of the
+Actions cache. The cache role is chosen from the caller's trigger: a `push`,
+`schedule` or `workflow_dispatch` on `refs/heads/main` uses the default-branch
+role, a `pull_request` uses the pull-request role, and anything else
+(other branches, tags, `pull_request_target`, `workflow_run`,
+`issue_comment`) gets no cache. The role is assumed with the job's OIDC token
+after the ECR login, and its credentials reach the build step only. If it
+cannot be assumed the build runs without a cache and the job warns, rather
+than failing. The cache prefix is `<token subject>/<repo-name>/`, so two images of
+one repository keep separate caches. Callers need `vars.mkmba_corp_account_id`
+(an org variable).
 
 ## Required secrets
 
@@ -247,11 +278,11 @@ secret explicitly is rejected as an undefined input.
 | `target`         | no       | (none)          | Build stage to stop at; unset builds the final stage                        |
 | `build-args`     | no       | (none)          | Extra `NAME=value` build arguments, one per line                            |
 | `platforms`      | no       | `linux/amd64`   | Target platforms to build                                                   |
-| `runs-on`        | no       | from `platforms` | Runner label. Unset, it is derived from `platforms`: `ubuntu-26.04-arm` for exactly `linux/arm64` (a native build rather than QEMU), `ubuntu-26.04` otherwise. A label set here is always used; one that emulates a single-platform build logs a warning |
+| `runs-on`        | no       | see below       | Runner label. When set it is always used, including over `mkmba_arm64_runner`, so a caller can stay on GitHub-hosted runners after setting that variable; one that emulates a single-platform build logs a warning. Unset, the runner is chosen as in [Runner choice](#runner-choice) |
 | `private-modules`| no       | `false`         | Mint a short-lived org-wide read-only token for the build and mount it as the BuildKit secret `github_token`; unset, no credential is mounted — see [Fetching private modules](#fetching-private-modules) |
 
 Only `platforms` and `private-modules` declare a default, and `runs-on` is
-derived from `platforms` when unset; the rest are simply unset, and the
+chosen as in [Runner choice](#runner-choice) when unset; the rest are simply unset, and the
 behaviour listed above is what the underlying actions do with an empty value.
 
 ## Usage
@@ -488,6 +519,20 @@ Note that the rewritten URL contains the token, so git prints it in full in
 authentication error messages and under `GIT_TRACE` / `go mod download -x`.
 Actions masks registered secrets in workflow logs; a local or fly build has no
 such masking, so do not paste failing build output around.
+
+# `deploy-to-ecs.yml`
+
+Reusable workflow that deploys a previously built image to ECS. Its inputs are
+declared in the workflow file; the one added for runner choice is:
+
+| Input     | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| `runs-on` | no       | (none)  | Runner label for the deploy job. When set it is used; unset, the calling repository's `mkmba_arm64_runner` variable when set, otherwise `ubuntu-latest`. The job installs `jq` with `sudo apt-get` when the runner lacks it |
+
+# `check-terraform.yml`
+
+Runs on `ubuntu-latest`, or on the runner named by the repository's
+`mkmba_arm64_runner` variable when it is set.
 
 # `self-test-actions.yml`
 

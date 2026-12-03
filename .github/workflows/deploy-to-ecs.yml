@@ -55,11 +55,19 @@ on:
         required: false
         type: string
         description: "if set (blank by default) will add a tag of the form name of 'ENV.deployed.TS to the ECR image after deployment."
+      runs-on:
+        required: false
+        type: string
+        description: "runner label for the deploy job. When set it wins over the calling repository's mkmba_arm64_runner variable; leave blank (default) to use that variable when set, else ubuntu-latest."
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on || vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     steps:
+    # The self-hosted pool's image has the AWS CLI but not jq.
+    - name: install jq if missing
+      run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
+
     - uses: aws-actions/configure-aws-credentials@v4
       with:
         role-to-assume: ${{ inputs.role-to-assume }}

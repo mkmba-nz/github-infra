@@ -39,10 +39,12 @@ on:
         required: false
         type: string
         description: |
-          Runner label for the build job. Leave blank (default) to derive it from
-          `platforms`: ubuntu-26.04-arm for exactly linux/arm64, so it builds natively
-          rather than under QEMU emulation, and ubuntu-26.04 otherwise. Set it only to
-          override that choice.
+          Runner label for the build job. When set it always wins, including over the
+          calling repository's `mkmba_arm64_runner` variable, so a caller can stay on
+          GitHub-hosted runners after that variable is set. Leave blank (default) to
+          derive it: the variable's label when it is set and `platforms` is exactly
+          linux/arm64; otherwise ubuntu-26.04-arm for exactly linux/arm64, so it builds
+          natively rather than under QEMU emulation, and ubuntu-26.04 otherwise.
       private-modules:
         required: false
         type: boolean
@@ -55,7 +57,9 @@ jobs:
   build-and-push:
     # The runner is chosen here, not by the input's default: a workflow_call input
     # default cannot reference another input.
-    runs-on: ${{ inputs.runs-on || (inputs.platforms == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04') }}
+    # vars is the calling repository's; it is only ever used for an exactly
+    # linux/arm64 build.
+    runs-on: ${{ inputs.runs-on || (inputs.platforms == 'linux/arm64' && vars.mkmba_arm64_runner) || (inputs.platforms == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04') }}
     steps:
       # persist-credentials: false keeps the job's GITHUB_TOKEN out of the
       # workspace .git/config, which a build context that includes .git would
@@ -117,14 +121,82 @@ jobs:
           ARCH: ${{ runner.arch }}
         run: echo "::warning::Building ${PLATFORMS} on a ${ARCH} runner runs under QEMU emulation, which is several times slower than a native build. Unless the emulation is intended, leave runs-on unset and the workflow picks a native runner."
 
+      # On the self-hosted pool the layer cache is S3, not type=gha. The role is
+      # chosen from the caller's trigger; triggers that can run pull-request code
+      # without being pull_request (pull_request_target, workflow_run,
+      # issue_comment, ...) get no cache, even on main.
+      #
+      # This runs after the ECR login on purpose: the cache role's credentials go to
+      # the build step only. Replacing the push role's credentials earlier would
+      # break the push.
+      - name: Assume the S3 layer cache role through GitHub OIDC
+        id: cache
+        if: ${{ runner.environment == 'self-hosted' }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACCOUNT_ID: ${{ vars.mkmba_corp_account_id }}
+          REPO_NAME: ${{ inputs.repo-name }}
+        run: |
+          set -uo pipefail
+          case "$EVENT_NAME" in
+            push|schedule|workflow_dispatch)
+              if [ "$REF" = "refs/heads/main" ]; then role=github-runner-cache-default-branch; else role=""; fi ;;
+            pull_request) role=github-runner-cache-pull-request ;;
+            *) role="" ;;
+          esac
+          if [ -z "$role" ]; then
+            echo "No S3 layer cache for a ${EVENT_NAME} on ${REF}."
+            exit 0
+          fi
+          if [ -z "$ACCOUNT_ID" ]; then
+            echo "::warning::vars.mkmba_corp_account_id is not set, so this build runs without a layer cache."
+            exit 0
+          fi
+          # The pool's runner image has no jq.
+          command -v jq >/dev/null || sudo apt-get install -y jq >/dev/null
+          errfile=$(mktemp)
+          if ! { jwt=$(curl -fsS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+                   "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=sts.amazonaws.com" | jq -er .value) \
+                 && { echo "::add-mask::${jwt}"; true; } \
+                 && sub=$(printf '%s' "$jwt" | cut -d. -f2 | tr '_-' '/+' \
+                   | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d | jq -er .sub) \
+                 && creds=$(env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+                   aws sts assume-role-with-web-identity --no-sign-request \
+                   --region us-east-2 \
+                   --role-arn "arn:aws:iam::${ACCOUNT_ID}:role/services/github/${role}" \
+                   --role-session-name "build-and-push-${GITHUB_RUN_ID}" \
+                   --web-identity-token "$jwt" \
+                   --query Credentials --output json); } 2>"$errfile"; then
+            echo "::warning::Could not assume ${role} (for example the calling job names an environment, whose subject the role does not trust), so this build runs without a layer cache. $(head -c 300 "$errfile" | tr -d '\r\n:')"
+            exit 0
+          fi
+          key=$(jq -r .AccessKeyId <<<"$creds")
+          secret=$(jq -r .SecretAccessKey <<<"$creds")
+          token=$(jq -r .SessionToken <<<"$creds")
+          echo "::add-mask::${secret}"
+          echo "::add-mask::${token}"
+          {
+            echo "access_key_id=${key}"
+            echo "secret_access_key=${secret}"
+            echo "session_token=${token}"
+            echo "spec=type=s3,region=us-east-2,bucket=mkmba-runner-cache-use2,prefix=${sub}/${REPO_NAME}/"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build, tag, and push docker image to Amazon ECR
         uses: docker/build-push-action@v6
+        env:
+          # Only the S3 cache needs these (Buildx hands the client's AWS credentials
+          # to BuildKit); otherwise keep whatever the job already has.
+          AWS_ACCESS_KEY_ID: ${{ steps.cache.outputs.access_key_id || env.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.cache.outputs.secret_access_key || env.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ steps.cache.outputs.session_token || env.AWS_SESSION_TOKEN }}
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.file }}
           target: ${{ inputs.target }}
-          cache-from: type=gha,scope=${{ inputs.repo-name }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.repo-name }}
+          cache-from: ${{ runner.environment == 'self-hosted' && steps.cache.outputs.spec || (runner.environment != 'self-hosted' && format('type=gha,scope={0}', inputs.repo-name)) || '' }}
+          cache-to: ${{ runner.environment == 'self-hosted' && steps.cache.outputs.spec && format('{0},mode=max,touch_refresh=24h', steps.cache.outputs.spec) || (runner.environment != 'self-hosted' && format('type=gha,mode=max,scope={0}', inputs.repo-name)) || '' }}
           platforms: ${{ inputs.platforms }}
           # With private-modules, inject a read-only GitHub credential so private go modules can be fetched
           # during builds. Use this channel: BuildKit mounts a secret only for the RUN
