@@ -1,4 +1,6 @@
 # Re-usable workflow to deploy a previously built image.
+# By default the image tagged with the run's github.sha is deployed; pass image-tag to deploy
+# a different tag already built and pushed for the repository.
 name: deploy-to-ecs
 permissions:
   id-token: write
@@ -23,6 +25,11 @@ on:
         required: false
         type: boolean
         default: false
+      image-tag:
+        required: false
+        type: string
+        default: ''
+        description: "tag of an image already built and pushed for repo-name to deploy; must be a plain Docker tag (^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$). When empty, the run's github.sha is used."
       source-region:
         required: false
         type: string
@@ -60,6 +67,20 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
+    - name: resolve and validate image tag
+      id: tag
+      env:
+        INPUT_IMAGE_TAG: ${{ inputs.image-tag }}
+        DEFAULT_IMAGE_TAG: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        tag="${INPUT_IMAGE_TAG:-$DEFAULT_IMAGE_TAG}"
+        if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+          echo "::error::image-tag is not a plain image tag"
+          exit 1
+        fi
+        echo "image_tag=${tag}" >> "$GITHUB_OUTPUT"
+
     - uses: aws-actions/configure-aws-credentials@v4
       with:
         role-to-assume: ${{ inputs.role-to-assume }}
@@ -69,7 +90,7 @@ jobs:
       if: ${{ inputs.wait-for-replication }}
       env:
         REPOSITORY_NAME: ${{ inputs.repo-name }}
-        IMAGE_TAG: ${{ github.sha }}
+        IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
         REGISTRY_ID: ${{ inputs.registry }}
         # we deploy from the destination region's copy, so we only care that
         # replication into this region (DEST_REGION) has completed.
@@ -158,7 +179,7 @@ jobs:
         REGION: ${{ inputs.region }}
         REPO_NAME: ${{ inputs.repo-name }}
         CLUSTER: ${{ inputs.cluster-name }}
-        IMAGE_TAG: ${{ github.sha }}
+        IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
         FAMILIES: ${{ steps.families.outputs.list }}
       run: |
         set -euo pipefail
@@ -207,12 +228,16 @@ jobs:
 
     - name: store updated image version in SSM
       if: ${{ inputs.put-version }}
+      env:
+        IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
       run: |
-        aws ssm put-parameter --name /${{ inputs.parameter-prefix != '' && inputs.parameter-prefix || steps.families.outputs.primary }}/image_tag --type String --value ${{ github.sha }} --overwrite
+        aws ssm put-parameter --name /${{ inputs.parameter-prefix != '' && inputs.parameter-prefix || steps.families.outputs.primary }}/image_tag --type String --value "$IMAGE_TAG" --overwrite
 
     # TODO: make this work with cross-account registries (role assumption!)
     - name: add deployment tag to image in ECR as a docker tag
       if: ${{ inputs.deployed-to-env != '' }}
+      env:
+        IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
       run: |
-        MANIFEST=$(aws ecr batch-get-image --repository-name ${{ inputs.repo-name }} --image-ids imageTag=${{ github.sha }} --output text --query 'images[].imageManifest')
+        MANIFEST=$(aws ecr batch-get-image --repository-name ${{ inputs.repo-name }} --image-ids imageTag="$IMAGE_TAG" --output text --query 'images[].imageManifest')
         aws ecr put-image --repository-name ${{ inputs.repo-name }} --image-tag "${{ inputs.deployed-to-env }}.deployed.$(date +%Y%m%d.%H%M)" --image-manifest "$MANIFEST"
