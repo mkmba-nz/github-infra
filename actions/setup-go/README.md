@@ -14,7 +14,7 @@ changes.
 
 | Input | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `go-version` | no | `1.26`, unless `dockerfile` supplies one | Override the default or Dockerfile-extracted Go version. Last resort. |
+| `go-version` | no | `1.27`, unless `dockerfile` supplies one | Override the default or Dockerfile-extracted Go version. Last resort. |
 | `dockerfile` | no | none | Path to a Dockerfile; the Go version is taken from its `FROM golang:` line. |
 | `module-prefix` | no | `""`, meaning `github.com/<calling repository's owner>` | Git URL prefix the token may authenticate, e.g. `github.com/example-org`. Vanity module paths resolve to it via go-import metadata. |
 | `goprivate` | no | `mkmba.nz,oncall-optimizer.com` | Module path patterns for `GOPRIVATE`, comma separated and prefix matched. |
