@@ -294,7 +294,7 @@ runtime stage:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 RUN apk add --no-cache git
 ENV GOPRIVATE=mkmba.nz,oncall-optimizer.com
 WORKDIR /src
