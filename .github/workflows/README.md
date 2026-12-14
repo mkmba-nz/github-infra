@@ -3,19 +3,22 @@
 Reusable workflow that runs Claude Code over a pull request and posts a
 review (approve / request-changes).
 
-A single workflow with two modes:
+A consumer repo needs **one** caller workflow, listening to pull request,
+review, review-thread-comment and conversation-comment events. The shared
+workflow decides per event whether a review could still change the outcome,
+and skips before any checkout when it could not.
 
-| Mode (input)   | Typical trigger (in consumer) | What it does                                                                                  |
-|----------------|-------------------------------|-----------------------------------------------------------------------------------------------|
-| `auto` (default) | `pull_request`              | Reviews on open/synchronize/etc. Skips silently if the PR is merged or closed, if the head commit is already approved, or if the diff was already reviewed. |
-| `requested`    | `pull_request_review_comment` | Re-reviews on demand. Skips dedupe, always runs, embeds the triggering comment body as reviewer special instructions. |
+| Mode (input)     | What it does |
+|------------------|--------------|
+| `auto` (default) | Decides from new info (see "Decision rule" below). Also handles an @-mention by a member as a forced review with the comment as instructions. |
+| `requested`      | Legacy, obsolete. The old second-file path (`review-agent-rereview.yml`): always runs, embeds the triggering comment body as reviewer special instructions. Existing callers keep working until removed. |
 
-Both modes share the same concurrency group (`pr-review-<number>`) with
-`cancel-in-progress: true`, so:
-
-- a new commit during an in-flight review or re-review supersedes it;
-- a rapid second @-mention cancels the first re-review (the latest
-  reviewer instructions win).
+The concurrency group is `pr-review-<number>`. A new commit (`pull_request`
+event) cancels an in-flight review. Comment events never cancel one: they
+queue behind it, and a newer queued run replaces an older queued one. So a
+developer who pushes and then replies to N threads gets one review of the
+push, and the queued comment run is decided afresh once it finishes (and is
+normally skipped, because the review postdates the replies).
 
 ## Required variables
 
@@ -52,6 +55,9 @@ otherwise enumerate.
   as approved, whether or not the repo dismisses stale approvals — though
   a push that leaves the diff unchanged can still be skipped by the
   diff-hash dedupe below.
+- **A diff-hash marker is not proof of review.** The marker comment is
+  written before the verdict, so dedupe pairs each marker with a bot review
+  submitted after it and before the next marker.
 - **Gateway ready** Sets up a Tailscale connection and sets environment
   variables in anticipation of the caller overriding the base URL to route
   reviews through a custom LLM gateway before Anthropic.  
@@ -60,62 +66,63 @@ otherwise enumerate.
 
 | Input                     | Required | Default                       | Description                                                                                  |
 |---------------------------|----------|-------------------------------|----------------------------------------------------------------------------------------------|
-| `mode`                    | no       | `auto`                        | `auto` or `requested` - see modes table above                                                |
+| `mode`                    | no       | `auto`                        | `auto` or legacy `requested` - see modes table above                                         |
 | `extra-instructions`      | no       | `""`                          | Repo-specific text appended to the end of the prompt                                         |
 
 ## Usage
 
-### Auto mode (pull_request)
+### Consumer workflow
 
 ```yaml
 # .github/workflows/review-agent.yml in the consumer repo
 name: Review Agent
-
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-
-jobs:
-  review:
-    uses: mkmba-nz/github-infra/.github/workflows/review-agent.yml@v1
-    secrets: inherit
-```
-
-That's the entire consumer-side workflow. The defaults handle the rest.
-
-### Requested mode (re-review on @-mention)
-
-```yaml
-# .github/workflows/review-agent-rereview.yml in the consumer repo
-name: Review Agent (Re-review)
-
-on:
+  pull_request_review:
+    types: [submitted]
   pull_request_review_comment:
     types: [created]
-
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+  id-token: write
+  contents: read
 jobs:
-  rereview:
+  review:
+    # Drops, before any runner is spent: the bot's own events (so a review
+    # in flight is never disturbed by its own output), comments from
+    # authors who are not members or Apps, issue comments that are not on
+    # a pull request, and PRs labelled skip-workflows.
     if: |
       !contains(github.event.pull_request.labels.*.name, 'skip-workflows') &&
-      (contains(github.event.comment.body, '@mkmba-review-agent') ||
-       contains(github.event.comment.body, '@review-agent')) &&
-       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
-    uses: mkmba-nz/github-infra/.github/workflows/review-agent.yml@v1
+      !contains(github.event.issue.labels.*.name, 'skip-workflows') &&
+      (github.event_name == 'pull_request' ||
+       (github.event.sender.login != 'mkmba-review-agent[bot]' &&
+        (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+        (github.event_name != 'pull_request_review' || github.event.review.body != '') &&
+        (github.event.sender.type == 'Bot' ||
+         contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+                  github.event.comment.author_association || github.event.review.author_association))))
+    uses: mkmba-nz/github-infra/.github/workflows/review-agent.yml@main
     secrets: inherit
-    with:
-      mode: requested
+
 ```
 
-The @-mention filter lives in the consumer's `if:` rather than inside the
-shared workflow so that each repo can choose its own handles (or add more).
+That is the entire consumer-side setup; **`review-agent-rereview.yml` is
+obsolete and should be deleted**. The job-level `if:` is not decoration: it
+drops, before any runner is spent, the review bot's own events (so a review in
+flight is never disturbed by its own inline comments, summary or review
+submission), comments from authors who are not members or Apps, issue comments
+that are not on a pull request, and PRs labelled `skip-workflows`.
 
-The `author_association` check restricts re-review triggering to repo
-members and collaborators. **This matters most for public repos**: any
-logged-in GitHub user can post a comment on a public PR, and that comment
-body is embedded directly in the prompt. Without the filter, an outsider
-could inject arbitrary instructions into your review bot. In a private
-repo the filter is effectively a no-op (everyone with PR-comment access
-is at least a collaborator) but it doesn't hurt to include.
+The `author_association` check restricts what counts as new info, and what can
+trigger a requested review, to repo members and GitHub Apps. **This matters
+most for public repos**: any logged-in GitHub user can post a comment on a
+public PR, and an @-mention comment body is embedded directly in the prompt.
+Only a member's @-mention reaches the prompt. The decide step repeats the check,
+so a caller that omits the `if:` is still safe, only less cheap.
 
 ### Adding repo-specific guidance
 
@@ -126,8 +133,7 @@ is at least a collaborator) but it doesn't hurt to include.
         automatically on deploy, so a broken migration ships immediately.
 ```
 
-The text is appended verbatim to the end of the prompt. Combine with
-`mode: requested` if needed.
+The text is appended verbatim to the end of the prompt.
 
 ## Review output
 
@@ -184,37 +190,55 @@ Three consequences worth knowing:
 The commands themselves are documented in the action's
 [README](../../actions/review-threads/README.md).
 
-## Skip / dedupe behaviour (auto mode only)
+## Decision rule (auto mode only)
 
-1. **PR is merged or closed** → skip entirely. The review would land after
-   the decision it was meant to inform. The state is read once, when the
-   job starts: a merge that happens mid-review does not interrupt it.
-2. **The head SHA already has an undismissed approval, from anyone** →
-   skip entirely. Nothing a fresh review says takes that approval away, so
-   it can only add noise, or race a merge the approval has already cleared.
-   A reviewer's effective state is their latest `APPROVED` /
-   `CHANGES_REQUESTED` / `DISMISSED` review; `COMMENTED` reviews are ignored
-   and never revoke an approval. One approval is enough to skip, even where
-   another reviewer's requested changes are still holding up the merge.
-3. **Diff hash matches a prior review comment** → skip. The same SHA was
-   reviewed; no work to do.
-4. **A prior review exists with a different diff hash** → re-review, but
-   in "focus on what's changed since the previous review" mode.
-5. **No prior review** → first-pass review.
+Definitions:
 
-Every review summary comment ends with a `diff-hash:<sha256>` marker that
-the dedupe logic reads on subsequent runs. Requested-mode re-reviews also
-emit this marker, so a subsequent auto-mode run on the same diff will
-correctly skip.
+- **new-info** - the diff hash differs from every diff hash already reviewed,
+  or an eligible comment was created after the bot's latest submitted review.
+- **eligible comment** - a thread comment, conversation comment or non-empty
+  review body, not authored by the review bot, whose author is an `OWNER`,
+  `MEMBER` or `COLLABORATOR`, or a GitHub App.
+- **bot-blocking** - the bot's latest effective review (`APPROVED`,
+  `CHANGES_REQUESTED` or `DISMISSED`) is `CHANGES_REQUESTED`, or the bot has
+  never reviewed. (GitHub cannot make an App a requested reviewer, so review
+  request state cannot express "the bot still owes a verdict".)
 
-All five cases are decided from one `gh pr view` fetch, and that fetch is
-deliberately fail-closed: if it fails (e.g. a GitHub API blip) the job fails
-with an `::error::` annotation and no review is posted. Without the data we
-cannot tell case 3 from case 5, and treating that as "no prior review" is
-what silently disabled the dedupe entirely for the workflow's first year.
-Re-run the job to recover from a transient failure.
+Decision, in order:
 
-In `requested` mode none of the above applies — the workflow always
+1. **PR is not open** -> skip.
+2. **A member @-mentions `@review-agent` or `@mkmba-review-agent` in a
+   comment** -> review, always, with the comment as reviewer special
+   instructions. Works from a thread comment or a conversation comment.
+3. **The head SHA has an undismissed approval from anyone AND the bot is not
+   blocking** -> skip. A reviewer's effective state is their latest
+   `APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` review; `COMMENTED` never
+   revokes an approval. If the bot's own `CHANGES_REQUESTED` stands, a human
+   approval does not skip.
+4. **No new-info** -> skip. A rebase that leaves the diff unchanged, a re-run,
+   and comments from outsiders are all no new info.
+5. **Otherwise** -> review. When the only new info is comments, it is a narrow
+   re-review: the bot re-evaluates its open threads against the replies and
+   resolves what is now addressed. When the diff changed it focuses on what
+   changed since the previous review.
+
+Comment events (`issue_comment`, `pull_request_review`,
+`pull_request_review_comment`) are decided on comments alone, before any
+checkout, since a push has its own `pull_request` event. Only `pull_request`
+events compute the diff hash.
+
+Every review summary comment ends with a `diff-hash:<sha256>` marker that the
+diff dedupe reads on subsequent runs.
+
+The decision is made from one `gh pr view` fetch plus one GraphQL fetch of the
+review threads, and is deliberately fail-closed: if either fails (e.g. a
+GitHub API blip) the job fails with an `::error::` annotation and no review is
+posted. Without the data we cannot tell a PR that needs a review from one that
+does not, and treating that as "no prior review" is what silently disabled the
+dedupe entirely for the workflow's first year. Re-run the job to recover from
+a transient failure. Every skip logs a `::notice::` naming the reason.
+
+In legacy `requested` mode none of the above applies - the workflow always
 proceeds to the review step.
 
 # `build-and-push.yml`
