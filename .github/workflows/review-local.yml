@@ -4,9 +4,18 @@ name: Review Agent
 # by invoking the sibling reusable workflow this repo typically
 # provides to other repos changes in this repo.
 
+# Same triggers and job-level filter as the consumer workflow documented in
+# .github/workflows/README.md, but runs this repo's own copy of the reusable workflow.
+
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+  issue_comment:
+    types: [created]
 
 permissions:
   pull-requests: write
@@ -15,5 +24,15 @@ permissions:
 
 jobs:
   review:
+    if: |
+      !contains(github.event.pull_request.labels.*.name, 'skip-workflows') &&
+      !contains(github.event.issue.labels.*.name, 'skip-workflows') &&
+      (github.event_name == 'pull_request' ||
+       (github.event.sender.login != 'mkmba-review-agent[bot]' &&
+        (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+        (github.event_name != 'pull_request_review' || github.event.review.body != '') &&
+        (github.event.sender.type == 'Bot' ||
+         contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+                  github.event.comment.author_association || github.event.review.author_association))))
     uses: ./.github/workflows/review-agent.yml
     secrets: inherit
