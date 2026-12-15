@@ -1,0 +1,88 @@
+name: deploy-release-file-to-ecs
+permissions:
+  contents: read
+
+# Deploys one ECS task family to production when a push to the production branch changes its
+# service's entry in the release file (.mkmba/production-revisions.yaml). Each ECS production deploy
+# workflow in the calling repository is a push trigger on the file that calls this with its service's
+# settings. Nothing here is specific to one repository.
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "The service's key in the release file."
+        required: true
+        type: string
+      role-to-assume:
+        required: true
+        type: string
+      registry:
+        required: true
+        type: string
+      region:
+        required: true
+        type: string
+      cluster-name:
+        required: true
+        type: string
+      repo-name:
+        required: true
+        type: string
+      task-family:
+        required: true
+        type: string
+      branch:
+        description: "The production branch: the one the release file is read from and entries must be on."
+        required: false
+        type: string
+        default: main
+      service-name:
+        description: "The ECS service to roll; blank for a scheduled task, which only registers."
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  # A push trigger's path filter starts this for any change to the file, and a service may have
+  # no healthy task while it is replaced, so only a push that changed this service's own entry
+  # deploys.
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.changed.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: changed
+        uses: mkmba-nz/github-infra/actions/production-revisions@main
+        with:
+          command: changed
+          service: ${{ inputs.service }}
+          before: ${{ github.event.before }}
+          after: ${{ github.sha }}
+
+  deploy:
+    needs: changed
+    if: needs.changed.outputs.deploy == 'true'
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      # Deploys of one task family queue rather than overlap, and the group is held across both jobs
+      # of the called workflow. A run that does not deploy stays out of the group, so it never
+      # cancels a pending deploy.
+      group: ${{ needs.changed.outputs.deploy == 'true' && format('deploy-{0}-{1}', inputs.cluster-name, inputs.task-family) || format('{0}-{1}', github.run_id, inputs.task-family) }}
+    uses: mkmba-nz/github-infra/.github/workflows/deploy-release-file-entry.yml@main
+    secrets: inherit
+    with:
+      service: ${{ inputs.service }}
+      branch: ${{ inputs.branch }}
+      role-to-assume: ${{ inputs.role-to-assume }}
+      registry: ${{ inputs.registry }}
+      region: ${{ inputs.region }}
+      cluster-name: ${{ inputs.cluster-name }}
+      repo-name: ${{ inputs.repo-name }}
+      task-family: ${{ inputs.task-family }}
+      service-name: ${{ inputs.service-name }}

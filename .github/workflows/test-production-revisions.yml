@@ -1,0 +1,19 @@
+name: test-production-revisions
+
+# Runs the unit tests of actions/production-revisions, which the release-file deploy workflows use.
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - actions/production-revisions/**
+      - .github/workflows/test-production-revisions.yml
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s actions/production-revisions

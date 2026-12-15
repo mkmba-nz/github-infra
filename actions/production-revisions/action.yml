@@ -1,0 +1,71 @@
+name: Production revisions
+description: >-
+  Runs one command of production_revisions.py, beside this file, on the release file
+  (.mkmba/production-revisions.yaml) in the checked-out repository. Nothing here is specific to one
+  repository.
+inputs:
+  command:
+    description: "changed, entry or check (see production_revisions.py)."
+    required: true
+  service:
+    description: "changed and entry: the service's key in the release file."
+    required: false
+    default: ''
+  before:
+    description: "changed: the commit before the push."
+    required: false
+    default: ''
+  after:
+    description: "changed: the commit the push left the production branch at."
+    required: false
+    default: ''
+  branch:
+    description: >-
+      check: the production branch. Each entry must be a commit on origin/<branch>, so the
+      checkout must have fetched it.
+    required: false
+    default: main
+  staging-workflows:
+    description: >-
+      check: one `<service>=<workflow file>` line for each service the file promotes, naming the
+      workflow that deploys the service to staging.
+    required: false
+    default: ''
+outputs:
+  result:
+    description: "changed: `true` or `false`. entry: the service's entry."
+    value: ${{ steps.run.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        SERVICE: ${{ inputs.service }}
+        BEFORE: ${{ inputs.before }}
+        AFTER: ${{ inputs.after }}
+        BRANCH: ${{ inputs.branch }}
+        STAGING_WORKFLOWS: ${{ inputs.staging-workflows }}
+      run: |
+        set -euo pipefail
+        script="${GITHUB_ACTION_PATH}/production_revisions.py"
+        case "$COMMAND" in
+          # Assigned before writing: a failing command inside echo's arguments would not stop the step.
+          changed)
+            result=$(python3 "$script" changed "$SERVICE" "$BEFORE" "$AFTER")
+            echo "result=${result}" >> "$GITHUB_OUTPUT"
+            ;;
+          entry)
+            result=$(python3 "$script" entry "$SERVICE")
+            echo "result=${result}" >> "$GITHUB_OUTPUT"
+            ;;
+          check)
+            args=()
+            while read -r workflow; do
+              if [[ -n "$workflow" ]]; then args+=(--staging-workflow "$workflow"); fi
+            done <<<"$STAGING_WORKFLOWS"
+            python3 "$script" check --branch "$BRANCH" "${args[@]}"
+            ;;
+          *) echo "::error::unknown command: $COMMAND"; exit 1 ;;
+        esac

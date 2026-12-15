@@ -524,3 +524,81 @@ and checks that a second call in the same job reuses that token, that
 that a job without `id-token: write` fails rather than degrading. Runs on
 pushes to `main` under `actions/`, on a weekday morning schedule, and on
 demand; its header comment says why not on a pull request.
+
+# `deploy-release-file-to-ecs.yml`
+
+Reusable workflow that deploys one ECS task family to production when a push changes that service's entry in the
+release file, `.mkmba/production-revisions.yaml` (see
+[`actions/production-revisions`](../../actions/production-revisions/README.md)). The caller is one small workflow per
+service, triggered by a push that touches the file. A push that changes a different service's entry, or only a
+comment, deploys nothing.
+
+The deploy reads the entry at the head of the production branch when it runs, not as the push left it, and the
+task family's concurrency group is held across both jobs, so a cancelled or re-run older deploy never rolls a
+service back. The deploy itself is a call to [`deploy-to-ecs.yml`](deploy-to-ecs.yml) at `main`, which is the
+workflow the production deploy roles trust; do not copy its steps into a caller.
+
+The chain is caller, `deploy-release-file-to-ecs.yml`, `deploy-release-file-entry.yml`, `deploy-to-ecs.yml`, which is
+GitHub's limit of four workflow levels: `deploy-to-ecs.yml` cannot call another reusable workflow without breaking
+these callers.
+
+## Inputs
+
+| Input | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `service` | yes | | The service's key in the release file. |
+| `role-to-assume` | yes | | Passed to `deploy-to-ecs.yml`. |
+| `registry` | yes | | Passed to `deploy-to-ecs.yml`. |
+| `region` | yes | | Passed to `deploy-to-ecs.yml`. |
+| `cluster-name` | yes | | Passed to `deploy-to-ecs.yml`; also names the concurrency group. |
+| `repo-name` | yes | | Passed to `deploy-to-ecs.yml`. |
+| `task-family` | yes | | Passed to `deploy-to-ecs.yml`; also names the concurrency group. |
+| `branch` | no | `main` | The production branch the release file is read from, for example `mkmba/production`. |
+| `service-name` | no | `""` | The ECS service to roll; blank for a scheduled task, which only registers. |
+
+The image deployed is the release file entry's commit, passed as `image-tag`: it must already have been built and
+pushed to `repo-name`. The caller needs `secrets: inherit` and must grant `id-token: write` and `contents: read`.
+
+## Usage
+
+```yaml
+# .github/workflows/deploy-web-production.yml in the consumer repo
+name: deploy-web-production
+on:
+  push:
+    branches: [ "main" ]            # the production branch
+    paths: [ ".mkmba/production-revisions.yaml" ]
+
+jobs:
+  deploy:
+    permissions:
+      id-token: write
+      contents: read
+    uses: mkmba-nz/github-infra/.github/workflows/deploy-release-file-to-ecs.yml@main
+    secrets: inherit
+    with:
+      service: web
+      branch: main                  # for example mkmba/production
+      role-to-assume: arn:aws:iam::111111111111:role/example-production-deploy
+      registry: 111111111111.dkr.ecr.ap-southeast-2.amazonaws.com
+      region: ap-southeast-2
+      cluster-name: example-production
+      repo-name: example/web
+      task-family: example-web
+      service-name: example-web
+```
+
+The caller's `on.push.branches` must list the same branch it passes as `branch`.
+
+# `deploy-release-file-entry.yml`
+
+Called by `deploy-release-file-to-ecs.yml`; consumers do not call it. It checks out only `.mkmba` from the head
+of `branch`, reads the service's entry with `actions/production-revisions`, and calls `deploy-to-ecs.yml` with the
+entry as `image-tag`. It is a separate workflow so that the caller's concurrency group covers both of its jobs.
+
+Its inputs, permissions and secrets are those of `deploy-release-file-to-ecs.yml`.
+
+# `test-production-revisions.yml`
+
+Runs the unit tests of [`actions/production-revisions`](../../actions/production-revisions/README.md) on pull requests
+to `main` that touch that directory or this workflow.
