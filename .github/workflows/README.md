@@ -230,8 +230,9 @@ events compute the diff hash.
 Every review summary comment ends with a `diff-hash:<sha256>` marker that the
 diff dedupe reads on subsequent runs.
 
-The decision is made from one `gh pr view` fetch plus one GraphQL fetch of the
-review threads, and is deliberately fail-closed: if either fails (e.g. a
+The decision is made from one `gh pr view` fetch plus GraphQL fetches of the
+review threads, conversation comments and review bodies (GraphQL because `gh pr
+view` cannot tell a GitHub App's comment from a person's), and is deliberately fail-closed: if any fails (e.g. a
 GitHub API blip) the job fails with an `::error::` annotation and no review is
 posted. Without the data we cannot tell a PR that needs a review from one that
 does not, and treating that as "no prior review" is what silently disabled the

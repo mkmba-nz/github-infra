@@ -179,17 +179,42 @@ jobs:
           fi
 
 
+          # gh pr view reports an author as a login only: a GitHub App's
+          # comments (the developer agent's replies) look like a person's and
+          # carry no Bot marker, so would never count. Conversation comments
+          # and review bodies come from GraphQL too, where the actor type is
+          # known. last: 100 is enough - only those after the bot's latest
+          # review matter.
+          if ! TOP=$(gh api graphql \
+                -F owner="${REPO%%/*}" -F repo="${REPO#*/}" -F number="$PR_NUMBER" \
+                -f query='
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequest(number: $number) {
+                        comments(last: 100) { nodes {
+                          createdAt authorAssociation author { login __typename } } }
+                        reviews(last: 100) { nodes {
+                          body submittedAt authorAssociation author { login __typename } } }
+                      }
+                    }
+                  }' | jq '.data.repository.pullRequest
+                           | [(.comments.nodes[]
+                               | {at: .createdAt, login: (.author.login // ""),
+                                  assoc: .authorAssociation,
+                                  is_bot: (.author.__typename == "Bot")}),
+                              (.reviews.nodes[]
+                               | select((.body // "") != "" and .submittedAt != null)
+                               | {at: .submittedAt, login: (.author.login // ""),
+                                  assoc: .authorAssociation,
+                                  is_bot: (.author.__typename == "Bot")})]'); then
+            echo "::error::Could not fetch comments and reviews for PR #$PR_NUMBER - unable to tell whether a review is needed"
+            exit 1
+          fi
+
           # Eligible comments after the bot's latest review (see the header).
-          NEW_COMMENTS=$(jq -n --argjson pr "$PR" --argjson th "$THREADS" \
+          NEW_COMMENTS=$(jq -n --argjson top "$TOP" --argjson th "$THREADS" \
             --arg bot "$BOT_SLUG" --arg since "$LAST_BOT_REVIEW" '
-            def person: {at: (.createdAt // .submittedAt),
-                         login: (.author.login // ""),
-                         assoc: .authorAssociation,
-                         is_bot: ((.author.is_bot // false)
-                                  or ((.author.login // "") | test("\\[bot\\]$|^app/")))};
-            [($pr.comments[] | person),
-             ($pr.reviews[] | select((.body // "") != "" and .submittedAt != null) | person),
-             $th[]]
+            [$top[], $th[]]
             | map(select(.login != $bot
                          and (.is_bot or (.assoc | IN("OWNER", "MEMBER", "COLLABORATOR")))
                          and .at > $since))
