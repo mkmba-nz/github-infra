@@ -1,0 +1,87 @@
+name: deploy-release-file-entry
+permissions:
+  contents: read
+
+# Deploys one service's entry in the release file (.mkmba/production-revisions.yaml) as it stands
+# at the head of the production branch when this runs, not as the push that started the caller
+# left it. The caller holds the task family's concurrency group across both jobs here, so when
+# GitHub cancels an older pending deploy for a newer one, or an operator re-runs an old run, the
+# deploy still ends on the latest entry and never rolls the service back to an earlier one. It
+# exists to be called by deploy-release-file-to-ecs.yml, so that both of its jobs run inside that
+# group.
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "The service's key in the release file."
+        required: true
+        type: string
+      role-to-assume:
+        required: true
+        type: string
+      registry:
+        required: true
+        type: string
+      region:
+        required: true
+        type: string
+      cluster-name:
+        required: true
+        type: string
+      repo-name:
+        required: true
+        type: string
+      task-family:
+        required: true
+        type: string
+      branch:
+        description: "The production branch: the one the release file is read from and entries must be on."
+        required: false
+        type: string
+        default: main
+      service-name:
+        description: "The ECS service to roll; blank for a scheduled task, which only registers."
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  entry:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.entry.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.branch }}
+          sparse-checkout: .mkmba
+      - id: entry
+        uses: mkmba-nz/github-infra/actions/production-revisions@main
+        with:
+          command: entry
+          service: ${{ inputs.service }}
+      - env:
+          SERVICE: ${{ inputs.service }}
+          REVISION: ${{ steps.entry.outputs.result }}
+        run: echo "Deploying ${SERVICE} at ${REVISION}"
+
+  # The production deploy roles trust only a job in deploy-to-ecs.yml in github-infra at main, so the
+  # deploy itself must stay in that workflow.
+  deploy:
+    needs: entry
+    permissions:
+      id-token: write
+      contents: read
+    uses: mkmba-nz/github-infra/.github/workflows/deploy-to-ecs.yml@main
+    secrets: inherit
+    with:
+      role-to-assume: ${{ inputs.role-to-assume }}
+      registry: ${{ inputs.registry }}
+      region: ${{ inputs.region }}
+      cluster-name: ${{ inputs.cluster-name }}
+      repo-name: ${{ inputs.repo-name }}
+      task-family: ${{ inputs.task-family }}
+      service-name: ${{ inputs.service-name }}
+      # The run's own commit is the merge that changed the file, which has no image; this also
+      # writes the image tag parameter with the entry's revision.
+      image-tag: ${{ needs.entry.outputs.revision }}
