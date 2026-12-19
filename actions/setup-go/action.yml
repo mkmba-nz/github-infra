@@ -22,6 +22,13 @@ inputs:
       existing value.
     required: false
     default: "mkmba.nz,oncall-optimizer.com"
+  with_private:
+    description: |
+      Set to 'false' to skip GOPRIVATE setup and private module
+      access (minting an org read token). For callers outside the organisation
+      that cannot mint tokens.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -58,12 +65,16 @@ runs:
         cache: ${{ steps.go-sum.outputs.enabled == 'true' }}
         cache-dependency-path: ${{ steps.go-sum.outputs.paths }}
 
-    - name: Set GOTOOLCHAIN and GOPRIVATE
+    - name: Set GOTOOLCHAIN
+      shell: bash
+      run: echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+    - name: Set GOPRIVATE
+      if: inputs.with_private != 'false'
       shell: bash
       env:
         GOPRIVATE_INPUT: ${{ inputs.goprivate }}
       run: |
-        echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
         # GOPRIVATE is prefix-matched against module paths (mkmba.nz covers
         # mkmba.nz/x), not against the git URL the go-import metadata names.
         if [ -n "$GOPRIVATE_INPUT" ]; then
@@ -74,6 +85,7 @@ runs:
     # sibling by relative path. See actions/github-org-token/README.md, which
     # also covers pointing a test run at another broker.
     - name: Mint org read token
+      if: inputs.with_private != 'false'
       shell: bash
       run: |
         set -euo pipefail
@@ -89,6 +101,7 @@ runs:
     # A separate step from the mint above on purpose: the token is exported
     # through $GITHUB_ENV, which the step that writes it cannot read back.
     - name: Configure private module access
+      if: inputs.with_private != 'false'
       shell: bash
       env:
         MODULE_PREFIX: ${{ inputs.module-prefix || format('github.com/{0}', github.repository_owner) }}
