@@ -55,6 +55,8 @@ jobs:
       - uses: mkmba-nz/github-infra/actions/setup-go@HEAD
         with:
           go-version: 1.27
+          # Hugo and its modules are all public; don't expose the org token
+          with_private: "false"
       - name: Resolve Hugo version
         id: hugo-version
         working-directory: ${{ inputs.working-directory }}
