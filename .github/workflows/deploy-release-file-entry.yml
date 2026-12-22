@@ -44,6 +44,11 @@ on:
         required: false
         type: string
         default: ''
+      put-version:
+        description: "Passed to deploy-to-ecs.yml: whether to write the image tag parameter."
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   entry:
@@ -82,6 +87,7 @@ jobs:
       repo-name: ${{ inputs.repo-name }}
       task-family: ${{ inputs.task-family }}
       service-name: ${{ inputs.service-name }}
-      # The run's own commit is the merge that changed the file, which has no image; this also
-      # writes the image tag parameter with the entry's revision.
+      put-version: ${{ inputs.put-version }}
+      # The run's own commit is the merge that changed the file, which has no image. When put-version
+      # is true, the image tag parameter is also written with the entry's revision.
       image-tag: ${{ needs.entry.outputs.revision }}
