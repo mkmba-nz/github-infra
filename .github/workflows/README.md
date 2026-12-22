@@ -555,6 +555,7 @@ these callers.
 | `task-family` | yes | | Passed to `deploy-to-ecs.yml`; also names the concurrency group. |
 | `branch` | no | `main` | The production branch the release file is read from, for example `mkmba/production`. |
 | `service-name` | no | `""` | The ECS service to roll; blank for a scheduled task, which only registers. |
+| `put-version` | no | `true` | Passed to `deploy-to-ecs.yml`: whether to write the image tag parameter. |
 
 The image deployed is the release file entry's commit, passed as `image-tag`: it must already have been built and
 pushed to `repo-name`. The caller needs `secrets: inherit` and must grant `id-token: write` and `contents: read`.

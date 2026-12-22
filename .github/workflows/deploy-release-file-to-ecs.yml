@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ''
+      put-version:
+        description: "Passed to deploy-to-ecs.yml: whether to write the image tag parameter."
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   # A push trigger's path filter starts this for any change to the file, and a service may have
@@ -86,3 +91,4 @@ jobs:
       repo-name: ${{ inputs.repo-name }}
       task-family: ${{ inputs.task-family }}
       service-name: ${{ inputs.service-name }}
+      put-version: ${{ inputs.put-version }}
