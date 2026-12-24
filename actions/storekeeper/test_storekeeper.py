@@ -1,0 +1,288 @@
+import base64
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from unittest import mock
+
+import storekeeper
+
+GOOD = """
+app_source:
+  path: apps/example
+mobile_apps:
+  - name: example-one
+    android:
+      application_id: org.example.one
+      unit_test_task: testReleaseUnitTest
+      bundle_task: bundleRelease
+      bundle_path: app/build/outputs/bundle/release/app-release.aab
+      upload_key_version: 00000000-0000-4000-8000-000000000000
+      store_account: example-play
+      gradle_properties:
+        flavour: one
+        on: "yes"
+      version_code_offset: 5
+      production:
+        version_code: 41201
+        rollout_fraction: 0.2
+  - name: no-android
+"""
+
+
+class ParseTest(unittest.TestCase):
+    def refused(self, old, new, message):
+        self.assertIn(old, GOOD)
+        with self.assertRaisesRegex(storekeeper.Failure, message):
+            storekeeper.parse(GOOD.replace(old, new, 1))
+
+    def test_good_file(self):
+        apps = storekeeper.parse(GOOD)
+        self.assertEqual(["example-one"], [app["name"] for app in apps])
+        self.assertEqual({"flavour": "one", "on": "yes"}, apps[0]["gradle_properties"])
+        self.assertEqual(5, apps[0]["version_code_offset"])
+
+    def test_unknown_key_at_any_level(self):
+        self.refused("app_source:", "extra: 1\napp_source:", "unknown key extra")
+        self.refused("  path:", "  extra: 1\n  path:", "unknown key extra")
+        self.refused("    android:", "    ios: {}\n    android:", "unknown key ios")
+        self.refused("      store_account:", "      extra: 1\n      store_account:", "unknown key extra")
+        self.refused("        rollout_fraction:", "        extra: 1\n        rollout_fraction:",
+                     "unknown key extra")
+
+    def test_missing_or_empty_required_key(self):
+        self.refused("      bundle_task: bundleRelease\n", "", "bundle_task is required")
+        self.refused("bundleRelease\n", '""\n', "bundle_task is required")
+        self.refused("        version_code: 41201\n", "", "version_code is required")
+        with self.assertRaisesRegex(storekeeper.Failure, "mobile_apps is required"):
+            storekeeper.parse("app_source: {path: a}\nmobile_apps: []")
+
+    def test_duplicate_names_and_keys(self):
+        self.refused("name: no-android", "name: example-one", "two mobile apps are named")
+        self.refused("flavour: one", "flavour: one\n        flavour: two", "duplicate key: flavour")
+
+    def test_patterns(self):
+        self.refused("name: example-one", "name: Example", "does not match")
+        self.refused("org.example.one", "example", "does not match")
+        self.refused("org.example.one", '"org.example.one\\n"', "does not match")
+        self.refused("testReleaseUnitTest", "test; rm", "does not match")
+        self.refused("apps/example", "apps/../example", "no '..'")
+        self.refused("apps/example", "/apps/example", "no '..' or empty")
+        self.refused("00000000-0000-4000-8000-000000000000", "ABC", "does not match")
+        self.refused("flavour: one", "flavour: 1", "must be a string")
+        self.refused("version_code_offset: 5", "version_code_offset: -1", "whole number")
+        self.refused("version_code_offset: 5", "version_code_offset: true", "whole number")
+        self.refused("rollout_fraction: 0.2", "rollout_fraction: 0", "above 0")
+
+    def test_not_yaml(self):
+        for text in ("a: [", "a: 1\n---\nb: 2", "- a", "", "a: !!bool x", "a: " + "[" * 5000):
+            with self.assertRaises(storekeeper.Failure):
+                storekeeper.parse(text)
+
+
+class VersionCodeTest(unittest.TestCase):
+    def test_order_and_limits(self):
+        self.assertEqual(41201, storekeeper.version_code(412, 1, 0))
+        self.assertGreater(storekeeper.version_code(413, 1, 0), storekeeper.version_code(412, 99, 0))
+        for run_number, attempt, offset in ((1, 100, 0), (21_000_000, 1, 0), (1, 1, 2_100_000_000)):
+            with self.assertRaises(storekeeper.Failure):
+                storekeeper.version_code(run_number, attempt, offset)
+
+
+def varint(value):
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def field(number, value):
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    if isinstance(value, str):
+        value = value.encode()
+    return varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def attribute(name, value, namespace="", resource=None, compiled=None):
+    out = (field(1, namespace) if namespace else b"") + field(2, name) + field(3, value)
+    if resource:
+        out += field(5, resource)
+    if compiled is not None:
+        out += field(6, field(7, field(6, compiled)))
+    return out
+
+
+def manifest(*attributes):
+    return field(1, field(3, "manifest") + b"".join(field(4, a) for a in attributes))
+
+
+PACKAGE = attribute("package", "org.example.one")
+
+
+def code(value="41201", compiled=41201):
+    return attribute("versionCode", value, storekeeper.ANDROID_NAMESPACE,
+                     storekeeper.VERSION_CODE_ID, compiled)
+
+
+# A manifest as `aapt2 link --proto-format --version-code 41201` writes it.
+AAPT2_MANIFEST = base64.b64decode(
+    "CpIECjkKB2FuZHJvaWQSKmh0dHA6Ly9zY2hlbWFzLmFuZHJvaWQuY29tL2Fway9yZXMvYW5kcm9pZBoCCAEaCG1hbmlmZXN0IhoS"
+    "B3BhY2thZ2UaD29yZy5leGFtcGxlLm9uZSJSCipodHRwOi8vc2NoZW1hcy5hbmRyb2lkLmNvbS9hcGsvcmVzL2FuZHJvaWQSEWNv"
+    "bXBpbGVTZGtWZXJzaW9uGgIzNiICCAEo8oqECDIEOgIwJCIoEhhwbGF0Zm9ybUJ1aWxkVmVyc2lvbkNvZGUaAjM2IgIIATIEOgIw"
+    "JCJQCipodHRwOi8vc2NoZW1hcy5hbmRyb2lkLmNvbS9hcGsvcmVzL2FuZHJvaWQSGWNvbXBpbGVTZGtWZXJzaW9uQ29kZW5hbWUa"
+    "AjE2KPOKhAgiKBIYcGxhdGZvcm1CdWlsZFZlcnNpb25OYW1lGgIxNiICCAEyBDoCMBAiUQoqaHR0cDovL3NjaGVtYXMuYW5kcm9p"
+    "ZC5jb20vYXBrL3Jlcy9hbmRyb2lkEgt2ZXJzaW9uQ29kZRoFNDEyMDEiAggBKJuEhAgyBjoEMPHBAipiCloaC2FwcGxpY2F0aW9u"
+    "IksKKmh0dHA6Ly9zY2hlbWFzLmFuZHJvaWQuY29tL2Fway9yZXMvYW5kcm9pZBIHaGFzQ29kZRoFZmFsc2UiAggBKIyAhAgyBDoC"
+    "QAAaBAgBEF8aAggB")
+
+
+class BundleTest(unittest.TestCase):
+    def identity(self, data, *extra):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "bundle.aab")
+            with zipfile.ZipFile(path, "w") as bundle:
+                bundle.writestr("base/manifest/AndroidManifest.xml", data)
+                for name in extra:
+                    bundle.writestr(name, "x")
+            return storekeeper.bundle_identity(path)
+
+    def test_identity(self):
+        self.assertEqual(("org.example.one", 41201), self.identity(manifest(PACKAGE, code())))
+
+    def test_identity_of_a_manifest_from_aapt2(self):
+        self.assertEqual(("org.example.one", 41201), self.identity(AAPT2_MANIFEST))
+
+    def test_refusals(self):
+        for data in (
+            manifest(PACKAGE),
+            manifest(code()),
+            manifest(PACKAGE, code(), code()),
+            manifest(PACKAGE, code(compiled=7)),
+            manifest(PACKAGE, code(compiled=None)),
+            manifest(PACKAGE, attribute("other", "1", resource=storekeeper.VERSION_CODE_ID), code()),
+            manifest(PACKAGE, code(), attribute("versionCodeMajor", "1")),
+            b"\x0a\xff",
+        ):
+            with self.assertRaises(storekeeper.Failure):
+                self.identity(data)
+
+    def test_signed_bundle(self):
+        with self.assertRaisesRegex(storekeeper.Failure, "already signed"):
+            self.identity(manifest(PACKAGE, code()), "META-INF/CERT.RSA")
+
+
+class SigningJobTest(unittest.TestCase):
+    """What the signing job refuses before it asks for a token or touches a key."""
+
+    APP = {"name": "one", "application_id": "org.example.one", "version_code_offset": 0,
+           "upload_key_version": "00000000-0000-4000-8000-000000000000"}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        environment = mock.patch.dict(os.environ, {
+            "RUNNER_TEMP": directory.name, "SK_APP": json.dumps(self.APP),
+            "GITHUB_RUN_NUMBER": "412", "GITHUB_RUN_ATTEMPT": "2"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def built(self, data=manifest(PACKAGE, code()), **change):
+        bundle = storekeeper.work("bundle", "one.aab")
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("base/manifest/AndroidManifest.xml", data)
+        storekeeper.write_state({
+            "name": "one", "result": "built", "build_attempt": 1, "version_code": 41201,
+            "unsigned_sha256": storekeeper.sha256(bundle), **change})
+
+    def refused(self, message):
+        with mock.patch.object(storekeeper, "oidc_token") as token:
+            with self.assertRaisesRegex(storekeeper.Failure, message):
+                storekeeper.sign()
+        token.assert_not_called()
+
+    def test_failed_or_missing_build(self):
+        self.refused("did not produce a bundle")
+        storekeeper.write_state({"name": "one", "result": "failed"})
+        self.refused("did not produce a bundle")
+
+    def test_version_code_the_run_did_not_give(self):
+        self.built(version_code=99999)
+        self.refused("did not give it")
+        self.built(build_attempt=3, version_code=41203)
+        self.refused("has not had")
+
+    def test_digest_mismatch(self):
+        self.built(unsigned_sha256="0" * 64)
+        self.refused("not the one the build job reported")
+
+    def test_bundle_that_ignored_what_it_was_given(self):
+        self.built(manifest(attribute("package", "org.example.two"), code()))
+        self.refused("the build was given org.example.one")
+        self.built(manifest(PACKAGE, code("7", 7)))
+        self.refused("version code 7")
+
+
+class CallTest(unittest.TestCase):
+    URL = "https://storekeeper.example.ts.net"
+
+    def call(self, *outcomes, url=URL):
+        opener = mock.Mock()
+        opener.open.side_effect = outcomes
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(storekeeper, "oidc_token", return_value="t") as token, \
+                mock.patch.object(storekeeper, "RETRY_DELAYS", (0,)), \
+                mock.patch.dict(os.environ, {"SK_SERVICE_URL": url}):
+            try:
+                return storekeeper.call("results", {}), token.call_count
+            except storekeeper.Failure as failure:
+                return str(failure), token.call_count
+
+    def error(self, status):
+        return urllib.error.HTTPError("u", status, "", {}, io.BytesIO(b"why"))
+
+    def test_retries_with_a_new_token_while_unreachable(self):
+        answer = io.BytesIO(b'{"failed": false}')
+        self.assertEqual(({"failed": False}, 2), self.call(self.error(503), answer))
+        message, tries = self.call(urllib.error.URLError("down"), self.error(503))
+        self.assertEqual(2, tries)
+        self.assertIn("could not be reached", message)
+
+    def test_no_token_leaves_for_another_address(self):
+        for url in ("https://example.org", "http://storekeeper.example.ts.net",
+                    "https://storekeeper.example.ts.net.example.org"):
+            message, tries = self.call(url=url)
+            self.assertEqual(0, tries)
+            self.assertIn("STOREKEEPER_URL", message)
+
+    def test_a_refusal_is_not_retried(self):
+        message, tries = self.call(self.error(403))
+        self.assertEqual(1, tries)
+        self.assertIn("refused the call: HTTP 403", message)
+
+
+class ResultsTest(unittest.TestCase):
+    def test_results(self):
+        apps = [{"name": n, "upload_key_version": k} for n, k in
+                (("signed", "v"), ("unsigned", "v"), ("built", ""), ("lost", ""))]
+        states = {
+            "signed": {"result": "signed", "version_code": 101},
+            "unsigned": {"result": "built", "version_code": 101},
+            "built": {"result": "built"},
+        }
+        self.assertEqual([
+            {"name": "signed", "result": "signed", "version_code": 101},
+            {"name": "unsigned", "result": "failed"},
+            {"name": "built", "result": "built"},
+            {"name": "lost", "result": "failed"},
+        ], storekeeper.results(apps, states))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,31 @@
+name: Storekeeper step
+
+description: |
+  Runs one step of .github/workflows/storekeeper-android.yml, which is the only
+  thing that uses this action. What a step needs it takes from the environment.
+
+inputs:
+  command:
+    description: "plan, start, start-build, finish, build, sign-check, sign, declare or report."
+    required: true
+
+outputs:
+  apps:
+    description: "plan: the Android mobile apps to build, as JSON."
+    value: ${{ steps.run.outputs.apps }}
+  signing:
+    description: "plan: the mobile apps that name an upload key version, as JSON."
+    value: ${{ steps.run.outputs.signing }}
+  signed:
+    description: "sign-check: true when an earlier attempt already signed."
+    value: ${{ steps.run.outputs.signed }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+      # -I: nothing in the workspace or the environment can supply a module.
+      run: python3 -I -u "$GITHUB_ACTION_PATH/storekeeper.py" "$COMMAND"
