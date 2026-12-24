@@ -1,0 +1,250 @@
+name: storekeeper-android
+
+# Builds, tests, signs and hands off every Android mobile app a repository's
+# .mkmba/storekeeper.yaml declares, and reports to storekeeper. See "storekeeper-android.yml"
+# in .github/workflows/README.md.
+#
+# This file's path on main is pinned by the signing role's trust policy, by the tailnet
+# identity and by the service: renaming or moving it breaks all three.
+#
+# Rules that keep the upload key away from an app source's code:
+#   - only the tailnet jobs and the signing job may ask for an OIDC token;
+#   - neither of them checks out the caller's repository;
+#   - a value from the storekeeper file reaches a step only through `env`.
+on:
+  workflow_call:
+
+jobs:
+  declare:
+    name: declare
+    # The same condition as `report` and `sign`: the only runs that sign or call.
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: start
+
+      - name: Join the tailnet
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_STOREKEEPER_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TS_STOREKEEPER_AUDIENCE }}
+          tags: tag:storekeeper-workflow
+
+      - name: Declare to storekeeper
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SK_SERVICE_URL: ${{ vars.STOREKEEPER_URL }}
+        with:
+          command: declare
+
+      - if: always()
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: finish
+
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      apps: ${{ steps.plan.outputs.apps }}
+      signing: ${{ steps.plan.outputs.signing }}
+    steps:
+      - uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: start
+
+      - name: Check the storekeeper file
+        id: plan
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          command: plan
+
+      - if: always()
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: finish
+
+  # Runs the app source's code: no id-token permission and no role.
+  build:
+    name: build ${{ matrix.app.name }}
+    needs: plan
+    if: needs.plan.outputs.apps != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.plan.outputs.apps) }}
+    runs-on: mkmba-x64
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    env:
+      SK_APP: ${{ toJSON(matrix.app) }}
+      SK_SIGNING_RUN: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
+    steps:
+      - uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: start-build
+
+      # Replaces an earlier attempt's state now, in case this instance is lost.
+      - if: env.SK_SIGNING_RUN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: storekeeper-state-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/state/${{ matrix.app.name }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Test and build the bundle
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: build
+
+      - if: env.SK_SIGNING_RUN == 'true' && matrix.app.upload_key_version != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: storekeeper-bundle-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/bundle/${{ matrix.app.name }}.aab
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - if: always() && env.SK_SIGNING_RUN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: storekeeper-state-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/state/${{ matrix.app.name }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - if: always()
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: finish
+
+  # Holds the upload key: no checkout of the caller's repository and none of its code.
+  sign:
+    name: sign ${{ matrix.app.name }}
+    needs: [plan, build]
+    # !cancelled(): one mobile app's failed build must not stop another's signing.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.signing != '[]' &&
+      github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.plan.outputs.signing) }}
+    runs-on: mkmba-x64
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    env:
+      SK_APP: ${{ toJSON(matrix.app) }}
+    steps:
+      - uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: start
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: storekeeper-state-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/state
+
+      - name: Check what the build job reported
+        id: check
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: sign-check
+
+      - if: steps.check.outputs.signed == 'false'
+        uses: actions/download-artifact@v8
+        with:
+          name: storekeeper-bundle-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/bundle
+
+      - if: steps.check.outputs.signed == 'false'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.mkmba_corp_account_id }}:role/services/github/storekeeper-signing
+          aws-region: us-east-2
+
+      - name: Sign and hand off
+        if: steps.check.outputs.signed == 'false'
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: sign
+
+      - if: steps.check.outputs.signed == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: storekeeper-state-${{ matrix.app.name }}
+          path: ${{ runner.temp }}/storekeeper/state/${{ matrix.app.name }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - if: always()
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: finish
+
+  report:
+    name: report
+    # declare is here only so that the run's start reaches the service before its end.
+    needs: [declare, plan, build, sign]
+    # always(): a failed or cancelled build must be reported too, and a failed declare
+    # must not stop the report.
+    if: always() && github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: start
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: storekeeper-state-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/storekeeper/state
+
+      - name: Join the tailnet
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ vars.TS_STOREKEEPER_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TS_STOREKEEPER_AUDIENCE }}
+          tags: tag:storekeeper-workflow
+
+      - name: Report to storekeeper
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SK_SERVICE_URL: ${{ vars.STOREKEEPER_URL }}
+        with:
+          command: report
+
+      - if: always()
+        uses: mkmba-nz/github-infra/actions/storekeeper@main
+        with:
+          command: finish

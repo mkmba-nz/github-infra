@@ -603,3 +603,140 @@ Its inputs, permissions and secrets are those of `deploy-release-file-to-ecs.yml
 
 Runs the unit tests of [`actions/production-revisions`](../../actions/production-revisions/README.md) on pull requests
 to `main` that touch that directory or this workflow.
+
+# `storekeeper-android.yml`
+
+Builds, tests and signs every Android mobile app that an app source's storekeeper file,
+`.mkmba/storekeeper.yaml`, declares, hands the signed mobile builds to the `storekeeper` service, and reports
+to it. The caller holds no signing or hand-off logic and no secret.
+
+Renaming or moving this file breaks the signing role's trust policy, the tailnet identity and the service's
+configuration, which all pin `mkmba-nz/github-infra/.github/workflows/storekeeper-android.yml@refs/heads/main`.
+
+## Usage
+
+```yaml
+# .github/workflows/storekeeper.yml in the app source's repository
+name: storekeeper
+on:
+  push:
+    branches: [main]
+    paths: ['.mkmba/storekeeper.yaml', 'path/to/app/**']
+  pull_request:
+    branches: [main]
+    paths: ['.mkmba/storekeeper.yaml', 'path/to/app/**']
+  schedule:
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+jobs:
+  android:
+    permissions:
+      contents: read
+      id-token: write
+    uses: mkmba-nz/github-infra/.github/workflows/storekeeper-android.yml@main
+```
+
+- Call it from **one** workflow file in a repository: version codes come from that workflow's run number.
+- The calling job must grant both permissions on every trigger, pull requests included. Only the signing
+  and tailnet jobs use `id-token`.
+- The calling job must name no `environment`, which would change the OIDC subject.
+- The repository must be private.
+
+## Inputs
+
+None, and no secrets. Everything comes from the storekeeper file. The workflow reads these organisation
+variables: `TS_STOREKEEPER_OAUTH_CLIENT_ID`, `TS_STOREKEEPER_AUDIENCE`, `STOREKEEPER_URL` (the service's base URL, `https://storekeeper.<tailnet>.ts.net`) and
+`mkmba_corp_account_id`.
+
+## Jobs
+
+| Job | Runs on | When | Does |
+|---|---|---|---|
+| `declare` | `ubuntu-latest` | signing runs | sends the storekeeper file to the service |
+| `plan` | `ubuntu-latest` | always | checks the storekeeper file; a refused file builds nothing |
+| `build <name>` | `mkmba-x64` | always | unit tests, then the bundle task |
+| `sign <name>` | `mkmba-x64` | signing runs, apps with an `upload_key_version` | signs and writes the mobile build and its record |
+| `report` | `ubuntu-latest` | signing runs, whatever happened before | sends each app's result to the service |
+
+A **signing run** is a `push`, `schedule` or `workflow_dispatch` run on `refs/heads/main`. Every other run
+builds and tests only. No build or signing job depends on the service: if a tailnet job fails because the
+service is down, re-run the failed jobs.
+
+## What the build is given
+
+The workflow runs `./gradlew` in `app_source.path`, so the Gradle wrapper must be committed there. It runs the
+unit-test task and then the bundle task, each with:
+
+| Gradle project property | Value |
+|---|---|
+| each key of `gradle_properties` | its string value |
+| `storekeeper.versionCode` | the version code |
+| `storekeeper.applicationId` | the file's `application_id` |
+
+The build **must** use the last two:
+
+```kotlin
+android {
+    defaultConfig {
+        applicationId = providers.gradleProperty("storekeeper.applicationId").get()
+        versionCode = providers.gradleProperty("storekeeper.versionCode").get().toInt()
+    }
+}
+```
+
+The bundle is expected at `bundle_path`, relative to `app_source.path`, after the bundle task. It must be
+unsigned: do not configure a release signing config. The signing job refuses a bundle that is signed, or
+whose application ID or version code differs from what the build was given.
+
+No Gradle or SDK cache is used.
+
+## Version codes
+
+`run number * 100 + run attempt + version_code_offset`, which must be under 2,100,000,000. A later run or
+re-run therefore gets a higher one. GitHub restarts run numbers if the calling workflow file is renamed or
+replaced; raise `version_code_offset` then.
+
+A re-run that reaches an app already signed by an earlier attempt leaves that mobile build as it is.
+
+## The storekeeper file
+
+```yaml
+app_source:
+  path: apps/example                      # required: the Gradle project, from the repository's root
+
+mobile_apps:
+  - name: example-one                     # required, unique
+    android:                              # optional: a mobile app without it is not built
+      application_id: org.example.one     # required
+      unit_test_task: testReleaseUnitTest # required
+      bundle_task: bundleRelease          # required
+      bundle_path: app/build/outputs/bundle/release/app-release.aab  # required, from app_source.path
+      upload_key_version: 00000000-0000-4000-8000-000000000000       # optional: without it, not signed
+      store_account: example-play         # optional: without it, never published
+      gradle_properties:                  # optional: string values
+        flavour: one
+      version_code_offset: 0              # optional: a whole number, 0 or more
+      production:                         # optional
+        version_code: 41201               # required in a production entry
+        rollout_fraction: 0.2             # optional: above 0, at most 1
+```
+
+| Value | Pattern |
+|---|---|
+| `name` | `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `application_id` | `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`, at most 150 characters |
+| `unit_test_task`, `bundle_task` | `^[A-Za-z0-9:_-]{1,200}$` |
+| `app_source.path`, `bundle_path` | `^[A-Za-z0-9._/-]{1,300}$`, relative, no `..` or empty segment |
+| `upload_key_version` | a UUID, lower case |
+| `store_account` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` |
+| a `gradle_properties` key | `^[A-Za-z][A-Za-z0-9_.]{0,99}$` |
+| `version_code_offset`, `production.version_code` | a whole number from 0 to 2,100,000,000 |
+
+The file is refused, and nothing is built, for an unknown key, a missing or empty required key, a repeated
+key or mobile app name, or a value that does not match its pattern. It is read with YAML 1.2's types, and
+`gradle_properties` values must be strings: quote numbers and booleans.
+
+# `test-storekeeper.yml`
+
+Runs the unit tests of `actions/storekeeper`, the steps of `storekeeper-android.yml`, on pull requests to
+`main` that touch that directory or this workflow.

@@ -7,3 +7,8 @@
 
 # Always last - Protect GitHub config explicitly
 /.github/ @mattbnz
+
+# The storekeeper workflow signs mobile builds and is trusted by the service:
+# keep these listed even if the rules above change.
+/.github/workflows/storekeeper-android.yml @mattbnz
+/actions/storekeeper/ @mattbnz
