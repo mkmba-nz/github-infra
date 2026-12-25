@@ -22,8 +22,10 @@ import urllib.request
 import zipfile
 
 AUDIENCE = "storekeeper"
-UPLOAD_KEY_BUCKET = "mkmba-storekeeper-upload-keys-use2"
+UPLOAD_KEY_BUCKET = "mkmba-storekeeper-keys-apse2"
+UPLOAD_KEY_REGION = "ap-southeast-2"
 MOBILE_BUILD_BUCKET = "mkmba-storekeeper-mobile-builds-use2"
+MOBILE_BUILD_REGION = "us-east-2"
 STOREKEEPER_FILE = ".mkmba/storekeeper.yaml"
 
 # A version code is run number * ATTEMPTS + run attempt + the file's offset.
@@ -489,8 +491,8 @@ def sign_check():
                 f"{state['version_code']}, SHA-256 `{state['bundle_sha256']}`")
 
 
-def aws(*arguments, what):
-    result = subprocess.run(["aws", "s3api", *arguments, "--region", "us-east-2"],
+def aws(*arguments, region, what):
+    result = subprocess.run(["aws", "s3api", *arguments, "--region", region],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if result.returncode:
         raise Failure(f"{what}: {result.stderr.strip()}")
@@ -527,6 +529,7 @@ def sign():
     os.chmod(os.path.dirname(key_file), 0o700)
     try:
         aws("get-object", "--bucket", UPLOAD_KEY_BUCKET, "--key", key_object, key_file,
+            region=UPLOAD_KEY_REGION,
             what=f"cannot read the upload key at s3://{UPLOAD_KEY_BUCKET}/{key_object}")
         try:
             with open(key_file, encoding="utf-8") as handle:
@@ -567,6 +570,7 @@ def sign():
     for path in (signed, record):
         target = f"{area}/{name}/{code}/{os.path.basename(path)}"
         aws("put-object", "--bucket", MOBILE_BUILD_BUCKET, "--key", target, "--body", path,
+            region=MOBILE_BUILD_REGION,
             what=f"cannot write s3://{MOBILE_BUILD_BUCKET}/{target}")
 
     write_state({**state, "result": "signed", "bundle_sha256": digest})

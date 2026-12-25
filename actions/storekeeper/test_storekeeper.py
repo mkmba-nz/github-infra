@@ -179,7 +179,7 @@ class BundleTest(unittest.TestCase):
 
 
 class SigningJobTest(unittest.TestCase):
-    """What the signing job refuses before it asks for a token or touches a key."""
+    """What the signing job refuses before it asks for a token or touches a key, and its S3 calls."""
 
     APP = {"name": "one", "application_id": "org.example.one", "version_code_offset": 0,
            "upload_key_version": "00000000-0000-4000-8000-000000000000"}
@@ -227,6 +227,42 @@ class SigningJobTest(unittest.TestCase):
         self.refused("the build was given org.example.one")
         self.built(manifest(PACKAGE, code("7", 7)))
         self.refused("version code 7")
+
+    def test_the_bucket_and_region_of_each_s3_call(self):
+        self.built()
+        calls = []
+
+        def run(arguments, **_):
+            if arguments[0] == "jarsigner":
+                with open(arguments[arguments.index("-signedjar") + 1], "wb") as handle:
+                    handle.write(b"signed")
+            else:
+                calls.append(arguments)
+                if arguments[2] == "get-object":
+                    with open(arguments[arguments.index("--region") - 1], "w") as handle:
+                        json.dump({"keystore": "", "store_password": "s",
+                                   "key_password": "k", "key_alias": "a"}, handle)
+            return mock.Mock(returncode=0)
+
+        claims = base64.urlsafe_b64encode(b'{"sub": "subject"}').decode()
+        with mock.patch.object(storekeeper, "oidc_token", return_value=f"h.{claims}.s"), \
+                mock.patch.object(storekeeper.subprocess, "run", run), \
+                mock.patch.object(storekeeper, "summary"), \
+                mock.patch.dict(os.environ, {"GITHUB_SHA": "0" * 40, "GITHUB_RUN_ID": "1"}):
+            storekeeper.sign()
+
+        def option(arguments, name):
+            return arguments[arguments.index(name) + 1]
+
+        self.assertEqual([
+            ("get-object", "mkmba-storekeeper-keys-apse2", "ap-southeast-2",
+             "subject/one/00000000-0000-4000-8000-000000000000.json"),
+            ("put-object", "mkmba-storekeeper-mobile-builds-use2", "us-east-2",
+             "subject/one/41201/bundle.aab"),
+            ("put-object", "mkmba-storekeeper-mobile-builds-use2", "us-east-2",
+             "subject/one/41201/record.json"),
+        ], [(a[2], option(a, "--bucket"), option(a, "--region"), option(a, "--key"))
+            for a in calls])
 
 
 class CallTest(unittest.TestCase):
