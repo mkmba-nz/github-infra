@@ -50,5 +50,6 @@ doesn't match itself.
 
 - The calling workflow must be triggered by a `pull_request` event - the
   action reads `github.event.pull_request.head.sha`.
-- `GITHUB_TOKEN` is used via `gh api`; no extra permissions are needed
-  beyond the default `contents: read`.
+- `GITHUB_TOKEN` is used to call the GitHub API; no extra permissions are
+  needed beyond the default `contents: read`.
+- The runner needs `curl` and `python3`.
