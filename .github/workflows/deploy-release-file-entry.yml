@@ -52,7 +52,7 @@ on:
 
 jobs:
   entry:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     outputs:
       revision: ${{ steps.entry.outputs.result }}
     steps:

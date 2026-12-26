@@ -265,8 +265,12 @@ The job runs on the first of these that applies:
 
 The variable holds the label of the org's self-hosted arm64 runner pool. Where
 it is unset and no `runs-on` is given, jobs run on GitHub-hosted runners.
-[`deploy-to-ecs.yml`](#deploy-to-ecsyml) and
-[`check-terraform.yml`](#check-terraformyml) follow the same variable.
+[`deploy-to-ecs.yml`](#deploy-to-ecsyml),
+[`check-terraform.yml`](#check-terraformyml), the
+[release-file deploy workflows](#deploy-release-file-to-ecsyml) and
+`hugo-deploy-to-s3.yml` follow the same variable. On a self-hosted runner
+`hugo-deploy-to-s3.yml` also sets up Node.js, which the runner image does not
+have.
 
 ## Layer cache
 
@@ -579,7 +583,8 @@ comment, deploys nothing.
 
 The deploy reads the entry at the head of the production branch when it runs, not as the push left it, and the
 task family's concurrency group is held across both jobs, so a cancelled or re-run older deploy never rolls a
-service back. The deploy itself is a call to [`deploy-to-ecs.yml`](deploy-to-ecs.yml) at `main`, which is the
+service back. Every job runs on the calling repository's `mkmba_arm64_runner` variable when set, otherwise
+`ubuntu-latest`. The deploy itself is a call to [`deploy-to-ecs.yml`](deploy-to-ecs.yml) at `main`, which is the
 workflow the production deploy roles trust; do not copy its steps into a caller.
 
 The chain is caller, `deploy-release-file-to-ecs.yml`, `deploy-release-file-entry.yml`, `deploy-to-ecs.yml`, which is
