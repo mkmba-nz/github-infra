@@ -250,8 +250,35 @@ BuildKit provenance attestation (the action default) and an SPDX SBOM
 attestation.
 
 AWS credentials come from an OIDC role assumption (`role-to-assume`), so the
-consumer needs no static AWS keys. Layers are cached in the GitHub Actions
-cache, scoped by `repo-name`.
+consumer needs no static AWS keys. Where layers are cached depends on the
+runner; see [Layer cache](#layer-cache).
+
+## Runner choice
+
+The job runs on the first of these that applies:
+
+1. the `runs-on` input, when given;
+2. the calling repository's Actions variable `mkmba_arm64_runner`, when it is
+   set and `platforms` is exactly `linux/arm64`;
+3. `ubuntu-26.04-arm` for exactly `linux/arm64` (a native build rather than
+   QEMU), `ubuntu-26.04` otherwise.
+
+The variable holds the label of the org's self-hosted arm64 runner pool. Where
+it is unset and no `runs-on` is given, jobs run on GitHub-hosted runners.
+[`deploy-to-ecs.yml`](#deploy-to-ecsyml) and
+[`check-terraform.yml`](#check-terraformyml) follow the same variable.
+
+## Layer cache
+
+| Runner        | Layer cache |
+|---------------|-------------|
+| GitHub-hosted | GitHub Actions cache (`type=gha`), scoped by `repo-name` |
+| Self-hosted   | S3 (`type=s3`), named by `repo-name` |
+
+On a self-hosted runner the workflow only selects the S3 cache. The runner image
+supplies its configuration and credentials, and decides whether a build gets a
+cache at all; the runner platform's own documentation describes how. A caller
+configures nothing for it, but must still grant `id-token: write`.
 
 ## Required secrets
 
@@ -272,11 +299,11 @@ secret explicitly is rejected as an undefined input.
 | `target`         | no       | (none)          | Build stage to stop at; unset builds the final stage                        |
 | `build-args`     | no       | (none)          | Extra `NAME=value` build arguments, one per line                            |
 | `platforms`      | no       | `linux/amd64`   | Target platforms to build                                                   |
-| `runs-on`        | no       | from `platforms` | Runner label. Unset, it is derived from `platforms`: `ubuntu-26.04-arm` for exactly `linux/arm64` (a native build rather than QEMU), `ubuntu-26.04` otherwise. A label set here is always used; one that emulates a single-platform build logs a warning |
+| `runs-on`        | no       | see [Runner choice](#runner-choice) | Runner label. A label set here is always used, even when `mkmba_arm64_runner` is set; one that emulates a single-platform build logs a warning |
 | `private-modules`| no       | `false`         | Mint a short-lived org-wide read-only token for the build and mount it as the BuildKit secret `github_token`; unset, no credential is mounted — see [Fetching private modules](#fetching-private-modules) |
 
 Only `platforms` and `private-modules` declare a default, and `runs-on` is
-derived from `platforms` when unset; the rest are simply unset, and the
+chosen as in [Runner choice](#runner-choice) when unset; the rest are simply unset, and the
 behaviour listed above is what the underlying actions do with an empty value.
 
 ## Usage
@@ -367,7 +394,7 @@ which would capture any `GITHUB_PAT` value a caller passes via `inputs.build-arg
   `RUN` has no credential.
 - **The build cache mount is cold every CI run and nothing depends on it**: it
   exists only to keep compiled objects out of the builder layer that the
-  workflow's `cache-to: type=gha,mode=max` exports to the Actions cache.
+  workflow's `cache-to` (`mode=max`) exports to the [layer cache](#layer-cache).
 - The official `golang` image sets `GOTOOLCHAIN=local` — do not unset it — so a
   `go.mod` requiring a newer Go than the `FROM` tag fails at the download step
   (and whoever raises the `go` directive raises the tag in the same change)
@@ -460,17 +487,17 @@ exactly as the `go mod download` step of the
 
 - **Do not use `git config --global` to install the rewrite.** That writes the
   token in cleartext to `/root/.gitconfig`, which is part of the layer's
-  filesystem — and this workflow's `cache-to: type=gha,mode=max` exports that
-  layer to the GitHub Actions cache, where anyone with access to the
-  repository's Actions environment can recover it. Mounting the secret and then
-  doing `git config --global` closes nothing.
+  filesystem — and this workflow's `cache-to` (`mode=max`) exports that layer
+  to the [layer cache](#layer-cache), where anyone who can read the cache can
+  recover it. Mounting the secret and then doing `git config --global` closes
+  nothing.
 - **The workspace checkout holds no git credential.** The workflow checks out
   with `persist-credentials: false`, so the
   `http."https://github.com/".extraheader` carrying the job's `GITHUB_TOKEN` is
   removed before the checkout step finishes, not left in `.git/config` for the
   rest of the job. Without that, a build context including `.git` (as a Go build
   needs, to stamp VCS info) copies the token into a layer — exported to the
-  Actions cache by the route above, and into the pushed image too where the copy
+  layer cache by the route above, and into the pushed image too where the copy
   lands in the final stage. So a `git` operation inside the build inherits no
   credential from the copied work tree: every authenticated fetch must use the
   `github_token` secret above.
@@ -513,6 +540,24 @@ Note that the rewritten URL contains the token, so git prints it in full in
 authentication error messages and under `GIT_TRACE` / `go mod download -x`.
 Actions masks registered secrets in workflow logs; a local or fly build has no
 such masking, so do not paste failing build output around.
+
+# `deploy-to-ecs.yml`
+
+Reusable workflow that deploys a previously built image to ECS. Its inputs are
+declared in the workflow file. The one that chooses the runner:
+
+| Input     | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| `runs-on` | no       | (none)  | Runner label for the deploy job. Unset, the job runs on the calling repository's `mkmba_arm64_runner` variable when set, otherwise `ubuntu-latest` |
+
+The job installs `jq` with `sudo apt-get` when the runner lacks it. The
+[release-file deploy workflows](#deploy-release-file-to-ecsyml) call this one
+without `runs-on`, so their deploys follow the variable.
+
+# `check-terraform.yml`
+
+Checks Terraform formatting on pull requests to `main`. It runs on the
+repository's `mkmba_arm64_runner` variable when set, otherwise `ubuntu-latest`.
 
 # `self-test-actions.yml`
 

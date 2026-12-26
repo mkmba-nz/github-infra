@@ -62,11 +62,19 @@ on:
         required: false
         type: string
         description: "if set (blank by default) will add a tag of the form name of 'ENV.deployed.TS to the ECR image after deployment."
+      runs-on:
+        required: false
+        type: string
+        description: "runner label for the deploy job; wins over the calling repository's mkmba_arm64_runner variable. When blank (default), that variable is used if set, else ubuntu-latest."
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on || vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     steps:
+    # The task definition is rendered with jq, which a self-hosted runner may not have.
+    - name: install jq if missing
+      run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
+
     - name: resolve and validate image tag
       id: tag
       env:

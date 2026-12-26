@@ -39,10 +39,12 @@ on:
         required: false
         type: string
         description: |
-          Runner label for the build job. Leave blank (default) to derive it from
-          `platforms`: ubuntu-26.04-arm for exactly linux/arm64, so it builds natively
-          rather than under QEMU emulation, and ubuntu-26.04 otherwise. Set it only to
-          override that choice.
+          Runner label for the build job. Set it only to override the default choice;
+          it also wins over the calling repository's `mkmba_arm64_runner` variable.
+          Leave blank (default) for: that variable's label when it is set and
+          `platforms` is exactly linux/arm64; otherwise ubuntu-26.04-arm for exactly
+          linux/arm64, so it builds natively rather than under QEMU emulation, and
+          ubuntu-26.04 otherwise.
       private-modules:
         required: false
         type: boolean
@@ -54,8 +56,8 @@ on:
 jobs:
   build-and-push:
     # The runner is chosen here, not by the input's default: a workflow_call input
-    # default cannot reference another input.
-    runs-on: ${{ inputs.runs-on || (inputs.platforms == 'linux/arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04') }}
+    # default cannot reference another input. vars is the calling repository's.
+    runs-on: ${{ inputs.runs-on || (inputs.platforms == 'linux/arm64' && (vars.mkmba_arm64_runner || 'ubuntu-26.04-arm') || 'ubuntu-26.04') }}
     steps:
       # persist-credentials: false keeps the job's GITHUB_TOKEN out of the
       # workspace .git/config, which a build context that includes .git would
@@ -78,6 +80,11 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registries: ${{ inputs.registries }}
+
+      # The token mint below needs jq, which a self-hosted runner may not have.
+      - name: Install jq if missing
+        if: ${{ inputs.private-modules }}
+        run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
 
       # Minted here, not by the caller: a called workflow runs as its own job, so
       # nothing the caller minted reaches it. @main is the self-reference
@@ -123,8 +130,10 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.file }}
           target: ${{ inputs.target }}
-          cache-from: type=gha,scope=${{ inputs.repo-name }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.repo-name }}
+          # A self-hosted runner's image supplies the rest of the S3 cache
+          # configuration and credentials.
+          cache-from: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0}', inputs.repo-name) || format('type=gha,scope={0}', inputs.repo-name) }}
+          cache-to: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0},mode=max', inputs.repo-name) || format('type=gha,mode=max,scope={0}', inputs.repo-name) }}
           platforms: ${{ inputs.platforms }}
           # With private-modules, inject a read-only GitHub credential so private go modules can be fetched
           # during builds. Use this channel: BuildKit mounts a secret only for the RUN
