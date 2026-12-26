@@ -42,7 +42,7 @@ defaults:
 
 jobs:
   build-and-deploy-to-s3:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     env:
       # Used when neither the hugo-version input nor .hugo-version supplies a version
       HUGO_DEFAULT_VERSION: "0.170.0"
@@ -90,6 +90,13 @@ jobs:
         # -tags extended is a no-op from Hugo v0.170 (LibSass removed) but still
         # gives LibSass to sites that pin an earlier version.
         run: CGO_ENABLED=1 go install -tags extended,withdeploy "github.com/gohugoio/hugo@v${HUGO_VERSION}"
+      # The self-hosted runner image has no Node.js, and the npm step below ignores a missing npm
+      - name: Set up Node.js
+        if: runner.environment == 'self-hosted'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
       - name: Install Node.js dependencies
         working-directory: ${{ inputs.working-directory }}
         run: |

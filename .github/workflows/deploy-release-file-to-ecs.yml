@@ -52,7 +52,7 @@ jobs:
   # no healthy task while it is replaced, so only a push that changed this service's own entry
   # deploys.
   changed:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     outputs:
       deploy: ${{ steps.changed.outputs.result }}
     steps:
