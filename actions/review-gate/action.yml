@@ -45,8 +45,23 @@ runs:
         # Query check runs for this commit, filtering to our check name.
         # Exclude the current run (which is in_progress) by filtering for
         # completed + successful runs only.
-        SUCCESSFUL=$(gh api "repos/${{ github.repository }}/commits/${SHA}/check-runs" \
-          --jq "[.check_runs[] | select(.name == \"${CHECK_NAME}\" and .status == \"completed\" and .conclusion == \"success\")] | length")
+        #
+        # curl and python3 rather than gh, which a self-hosted runner may not
+        # have. The token goes in on stdin to stay off the command line, and -I
+        # keeps the workspace off python's import path.
+        RESPONSE=$(curl -sS --fail-with-body -L --connect-timeout 10 --max-time 60 \
+          -H @- -H "Accept: application/vnd.github+json" \
+          "${GITHUB_API_URL}/repos/${{ github.repository }}/commits/${SHA}/check-runs" \
+          <<<"Authorization: Bearer ${GH_TOKEN}") \
+          || { echo "::error::could not list check runs: ${RESPONSE//$'\n'/ }"; exit 1; }
+        SUCCESSFUL=$(CHECK_NAME="$CHECK_NAME" python3 -I -c '
+        import json, os, sys
+        print(sum(
+            run["name"] == os.environ["CHECK_NAME"]
+            and run["status"] == "completed"
+            and run["conclusion"] == "success"
+            for run in json.load(sys.stdin)["check_runs"]
+        ))' <<<"$RESPONSE")
 
         if [ "$SUCCESSFUL" -gt 0 ]; then
           echo "should_skip=true" >> $GITHUB_OUTPUT
