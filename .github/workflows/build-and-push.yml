@@ -81,11 +81,6 @@ jobs:
         with:
           registries: ${{ inputs.registries }}
 
-      # The token mint below needs jq, which a self-hosted runner may not have.
-      - name: Install jq if missing
-        if: ${{ inputs.private-modules }}
-        run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
-
       # Minted here, not by the caller: a called workflow runs as its own job, so
       # nothing the caller minted reaches it. @main is the self-reference
       # review-agent.yml also makes - a workflow cannot name its own ref.
