@@ -550,9 +550,8 @@ declared in the workflow file. The one that chooses the runner:
 |-----------|----------|---------|-------------|
 | `runs-on` | no       | (none)  | Runner label for the deploy job. Unset, the job runs on the calling repository's `mkmba_arm64_runner` variable when set, otherwise `ubuntu-latest` |
 
-The job installs `jq` with `sudo apt-get` when the runner lacks it. The
-[release-file deploy workflows](#deploy-release-file-to-ecsyml) call this one
-without `runs-on`, so their deploys follow the variable.
+The [release-file deploy workflows](#deploy-release-file-to-ecsyml) call this
+one without `runs-on`, so their deploys follow the variable.
 
 # `check-terraform.yml`
 

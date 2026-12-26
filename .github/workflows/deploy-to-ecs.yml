@@ -71,10 +71,6 @@ jobs:
   deploy:
     runs-on: ${{ inputs.runs-on || vars.mkmba_arm64_runner || 'ubuntu-latest' }}
     steps:
-    # The task definition is rendered with jq, which a self-hosted runner may not have.
-    - name: install jq if missing
-      run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
-
     - name: resolve and validate image tag
       id: tag
       env:
