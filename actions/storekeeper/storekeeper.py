@@ -24,8 +24,6 @@ import urllib.request
 import zipfile
 
 AUDIENCE = "storekeeper"
-UPLOAD_KEY_BUCKET = "mkmba-storekeeper-keys-apse2"
-UPLOAD_KEY_REGION = "ap-southeast-2"
 MOBILE_BUILD_BUCKET = "mkmba-storekeeper-mobile-builds-use2"
 MOBILE_BUILD_REGION = "us-east-2"
 STOREKEEPER_FILE = ".mkmba/storekeeper.yaml"
@@ -424,13 +422,13 @@ def bundle_identity(path):
 
 def plan():
     apps = parse(read_storekeeper_file())
-    signing = [{key: app[key] for key in
+    pushing = [{key: app[key] for key in
                 ("name", "application_id", "upload_key_version", "version_code_offset")}
                for app in apps if app["upload_key_version"]]
     append("GITHUB_OUTPUT", f"apps={json.dumps(apps)}")
-    append("GITHUB_OUTPUT", f"signing={json.dumps(signing)}")
+    append("GITHUB_OUTPUT", f"push={json.dumps(pushing)}")
     summary(f"`{STOREKEEPER_FILE}` accepted: {len(apps)} Android mobile app(s), "
-            f"{len(signing)} with an upload key.")
+            f"{len(pushing)} with an upload key.")
 
 
 def start():
@@ -560,7 +558,7 @@ def build():
 def built_state(app):
     """The build job's report of this mobile app, checked against this run."""
     state = read_states().get(app["name"], {})
-    if state.get("result") not in ("built", "signed"):
+    if state.get("result") not in ("built", "pushed"):
         raise Failure(f"the build of {app['name']} did not produce a bundle")
     # The job that wrote this ran the app source's code: nothing in it is used unchecked.
     attempt = state.get("build_attempt")
@@ -569,22 +567,9 @@ def built_state(app):
     code = version_code(int(env("GITHUB_RUN_NUMBER")), attempt, app["version_code_offset"])
     if state.get("version_code") != code:
         raise Failure(f"the build of {app['name']} reports a version code this run did not give it")
-    digests = ["unsigned_sha256"] + (["bundle_sha256"] if state["result"] == "signed" else [])
-    for key in digests:
-        string(state.get(key), f"the build of {app['name']}: {key}", r"[0-9a-f]{64}")
+    string(state.get("unsigned_sha256"), f"the build of {app['name']}: unsigned_sha256",
+           r"[0-9a-f]{64}")
     return {**state, "version_code": code}
-
-
-def sign_check():
-    app = json.loads(env("SK_APP"))
-    state = built_state(app)
-    # Signing again would give the same version code another SHA-256, which the
-    # service refuses; an earlier attempt's signed mobile build stands.
-    signed = state["result"] == "signed"
-    append("GITHUB_OUTPUT", f"signed={'true' if signed else 'false'}")
-    if signed:
-        summary(f"`{app['name']}`: signed by an earlier attempt, version code "
-                f"{state['version_code']}, SHA-256 `{state['bundle_sha256']}`")
 
 
 def aws(*arguments, region, what):
@@ -594,7 +579,7 @@ def aws(*arguments, region, what):
         raise Failure(f"{what}: {result.stderr.strip()}")
 
 
-def sign():
+def push():
     app = json.loads(env("SK_APP"))
     name = string(app["name"], "name", NAME)
     application_id = string(app["application_id"], "application_id", APPLICATION_ID, 150)
@@ -602,55 +587,18 @@ def sign():
     state = built_state(app)
     code = state["version_code"]
 
-    unsigned = work("bundle", f"{name}.aab")
-    if sha256(unsigned) != state["unsigned_sha256"]:
+    bundle = work("bundle", f"{name}.aab")
+    digest = sha256(bundle)
+    if digest != state["unsigned_sha256"]:
         raise Failure("the bundle's SHA-256 is not the one the build job reported")
-    identity = bundle_identity(unsigned)
+    identity = bundle_identity(bundle)
     if identity != (application_id, code):
         raise Failure(f"the bundle holds application ID {identity[0]} and version code "
                       f"{identity[1]}; the build was given {application_id} and {code}")
 
-    # The area is this job's own OIDC subject, which the signing role is held to.
-    try:
-        claims = oidc_token("sts.amazonaws.com").split(".")[1]
-        area = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
-    except (urllib.error.URLError, http.client.HTTPException, OSError,
-            ValueError, KeyError, IndexError) as error:
-        raise Failure(f"cannot read this job's OIDC subject: {error}") from None
-
-    key_object = f"{area}/{name}/{key_version}.json"
-    key_file = work("key", "key.json")
-    keystore = work("key", "keystore.p12")
-    signed = work("signed", "bundle.aab")
-    os.chmod(os.path.dirname(key_file), 0o700)
-    try:
-        aws("get-object", "--bucket", UPLOAD_KEY_BUCKET, "--key", key_object, key_file,
-            region=UPLOAD_KEY_REGION,
-            what=f"cannot read the upload key at s3://{UPLOAD_KEY_BUCKET}/{key_object}")
-        try:
-            with open(key_file, encoding="utf-8") as handle:
-                key = json.load(handle)
-            with open(keystore, "wb") as handle:
-                handle.write(base64.b64decode(key["keystore"], validate=True))
-            secrets = {"SK_STORE_PASSWORD": key["store_password"],
-                       "SK_KEY_PASSWORD": key["key_password"]}
-            alias = key["key_alias"]
-        except (KeyError, TypeError, ValueError):
-            # No detail: a parser's message can quote the key.
-            raise Failure(f"s3://{UPLOAD_KEY_BUCKET}/{key_object} is not an upload key object") from None
-        if subprocess.run(
-                ["jarsigner", "-keystore", keystore, "-storetype", "PKCS12",
-                 "-storepass:env", "SK_STORE_PASSWORD", "-keypass:env", "SK_KEY_PASSWORD",
-                 "-signedjar", signed, unsigned, alias],
-                env={**os.environ, **secrets}).returncode:
-            raise Failure("jarsigner failed")
-    finally:
-        for path in (key_file, keystore):
-            if os.path.exists(path):
-                os.remove(path)
-
-    digest = sha256(signed)
-    record = work("signed", "record.json")
+    # A repeat must write the same bytes: the service refuses a version code that
+    # comes back with another SHA-256. So nothing here may vary between attempts.
+    record = work("push", "record.json")
     with open(record, "w", encoding="utf-8") as handle:
         json.dump({
             "mobile_app": name,
@@ -663,14 +611,23 @@ def sign():
             "upload_key_version": key_version,
             "bundle_sha256": digest,
         }, handle)
-    for path in (signed, record):
-        target = f"{area}/{name}/{code}/{os.path.basename(path)}"
+    # The area is this job's own OIDC subject, which the pusher role is held to.
+    try:
+        claims = oidc_token("sts.amazonaws.com").split(".")[1]
+        area = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
+    except (urllib.error.URLError, http.client.HTTPException, OSError,
+            ValueError, KeyError, IndexError) as error:
+        raise Failure(f"cannot read this job's OIDC subject: {error}") from None
+
+    # The record second: it says that the bundle is there.
+    for path, file in ((bundle, "bundle.aab"), (record, "record.json")):
+        target = f"unsigned/{area}/{name}/{code}/{file}"
         aws("put-object", "--bucket", MOBILE_BUILD_BUCKET, "--key", target, "--body", path,
             region=MOBILE_BUILD_REGION,
             what=f"cannot write s3://{MOBILE_BUILD_BUCKET}/{target}")
 
-    write_state({**state, "result": "signed", "bundle_sha256": digest})
-    summary(f"`{name}`: signed, version code {code}, bundle SHA-256 `{digest}`")
+    write_state({**state, "result": "pushed"})
+    summary(f"`{name}`: pushed, version code {code}, unsigned bundle SHA-256 `{digest}`")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -734,11 +691,11 @@ def results(apps, states):
     entries = []
     for app in apps:
         state = states.get(app["name"], {})
-        success = "signed" if app["upload_key_version"] else "built"
+        success = "pushed" if app["upload_key_version"] else "built"
         entry = {"name": app["name"], "result": "failed"}
         if state.get("result") == success:
             entry["result"] = success
-            if success == "signed":
+            if success == "pushed":
                 entry["version_code"] = state["version_code"]
         entries.append(entry)
     return entries
@@ -756,7 +713,7 @@ def report():
 
 
 COMMANDS = {"plan": plan, "start": start, "start-build": start_build, "finish": finish, "build": build,
-            "sign-check": sign_check, "sign": sign, "declare": declare, "report": report}
+            "push": push, "declare": declare, "report": report}
 
 
 if __name__ == "__main__":
