@@ -59,6 +59,11 @@ PATH = r"[A-Za-z0-9._/-]{1,300}"
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 STORE_ACCOUNT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 PROPERTY_KEY = r"[A-Za-z][A-Za-z0-9_.]{0,99}"
+REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+SERVICE_ACCOUNT = r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com"
+IDENTITY_PROVIDER = (r"projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+"
+                     r"/providers/[a-z0-9-]+")
+MAX_STORE_ACCOUNTS = 10
 
 
 class Failure(Exception):
@@ -144,9 +149,66 @@ def whole_number(value, where):
     return value
 
 
+def items(value, where):
+    """A list's elements. As in the service, a key with no value counts as absent."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise Failure(f"{where}: must be a list")
+    return value
+
+
+def check_store_accounts(accounts):
+    """Refuse what the service refuses. Registering a store account is the service's alone."""
+    if len(accounts) > MAX_STORE_ACCOUNTS:
+        raise Failure(f"store_accounts: at most {MAX_STORE_ACCOUNTS} store accounts")
+    names, service_accounts = set(), set()
+    for index, account in enumerate(accounts):
+        where = f"store_accounts[{index}]"
+        mapping(account, where,
+                ("name", "store", "service_account", "workload_identity_provider"), ("repositories",))
+        name = string(account["name"], f"{where}.name", STORE_ACCOUNT)
+        if name in names:
+            raise Failure(f"two store accounts are named {name}")
+        names.add(name)
+        if account["store"] != "google-play":
+            raise Failure(f"{where}.store: must be google-play")
+        service_account = string(account["service_account"], f"{where}.service_account", SERVICE_ACCOUNT)
+        if service_account in service_accounts:
+            raise Failure(f"two store accounts have the service account {service_account}")
+        service_accounts.add(service_account)
+        string(account["workload_identity_provider"], f"{where}.workload_identity_provider",
+               IDENTITY_PROVIDER)
+
+        repositories, allowed = set(), set()
+        for position, entry in enumerate(items(account.get("repositories"), f"{where}.repositories")):
+            entry_where = f"{where}.repositories[{position}]"
+            mapping(entry, entry_where, ("repository",), ("application_ids",))
+            repository = string(entry["repository"], f"{entry_where}.repository", REPOSITORY).lower()
+            if repository in repositories:
+                raise Failure(f"{entry_where}: {repository} is listed twice")
+            repositories.add(repository)
+            for application_id in items(entry.get("application_ids"), f"{entry_where}.application_ids"):
+                string(application_id, f"{entry_where}.application_ids", APPLICATION_ID)
+                if application_id in allowed:
+                    raise Failure(f"{entry_where}: {application_id} is listed twice in the store account")
+                allowed.add(application_id)
+
+
 def parse(text):
     """The mobile apps to build, or Failure when the whole file is refused."""
-    document = mapping(load_yaml(text), "the file", ("app_source", "mobile_apps"))
+    document = load_yaml(text)
+    # A repository may own store accounts and have no app source. An empty list of
+    # them counts, so that the last one can be withdrawn.
+    accounts_only = (
+        isinstance(document, dict) and document.get("store_accounts") is not None
+        and document.get("app_source") is None and document.get("mobile_apps") in (None, []))
+    mapping(document, "the file",
+            () if accounts_only else ("app_source", "mobile_apps"),
+            ("app_source", "mobile_apps", "store_accounts"))
+    check_store_accounts(items(document.get("store_accounts"), "store_accounts"))
+    if accounts_only:
+        return []
     source = mapping(document["app_source"], "app_source", ("path",))
     source_path = relative_path(source["path"], "app_source.path")
     if not isinstance(document["mobile_apps"], list):

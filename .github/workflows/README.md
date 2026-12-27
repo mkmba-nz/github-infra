@@ -809,21 +809,38 @@ mobile_apps:
       production:                         # optional
         version_code: 41201               # required in a production entry
         rollout_fraction: 0.2             # optional: above 0, at most 1
+
+store_accounts:                           # optional: the store accounts this repository owns, at most 10
+  - name: example-play                    # required, unique
+    store: google-play                    # required: the only store so far
+    service_account: publisher@example-play.iam.gserviceaccount.com   # required, unique
+    workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/storekeeper/providers/aws   # required
+    repositories:                         # optional: who may publish to it
+      - repository: example/apps          # required, unique in the store account
+        application_ids: [org.example.one] # each unique in the store account
 ```
+
+A file with a `store_accounts` list, even an empty one, may leave out both `app_source` and `mobile_apps`:
+nothing is built, and the service still reads the list.
 
 | Value | Pattern |
 |---|---|
 | `name` | `^[a-z0-9][a-z0-9-]{0,62}$` |
-| `application_id` | `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`, at most 150 characters |
+| `application_id`, `store_accounts[].repositories[].application_ids` | `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`; a mobile app's `application_id` at most 150 characters |
 | `unit_test_task`, `instrumented_test_task`, `bundle_task` | `^[A-Za-z0-9:_-]{1,200}$` |
 | `app_source.path`, `bundle_path` | `^[A-Za-z0-9._/-]{1,300}$`, relative, no `..` or empty segment |
 | `upload_key_version` | a UUID, lower case |
-| `store_account` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` |
+| `store_account`, `store_accounts[].name` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` |
+| `store_accounts[].service_account` | `^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$` |
+| `store_accounts[].workload_identity_provider` | `^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$` |
+| `store_accounts[].repositories[].repository` | `^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$` |
 | a `gradle_properties` key | `^[A-Za-z][A-Za-z0-9_.]{0,99}$` |
 | `version_code_offset`, `production.version_code` | a whole number from 0 to 2,100,000,000 |
 
 The file is refused, and nothing is built, for an unknown key, a missing or empty required key, a repeated
-key or mobile app name, or a value that does not match its pattern. It is read with YAML 1.2's types, and
+key or mobile app name, or a value that does not match its pattern. So it is for more than 10 store accounts,
+a `store` other than `google-play`, or a repeated store account name, service account, repository or
+application ID, within the scope the comments above give. It is read with YAML 1.2's types, and
 `gradle_properties` values must be strings: quote numbers and booleans. An `instrumented_test_task` with no
 value counts as absent.
 
