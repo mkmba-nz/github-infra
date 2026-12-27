@@ -685,12 +685,16 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: read   # optional
     uses: mkmba-nz/github-infra/.github/workflows/storekeeper-android.yml@main
 ```
 
 - Call it from **one** workflow file in a repository: version codes come from that workflow's run number.
-- The calling job must grant both permissions on every trigger, pull requests included. Only the push
+- The calling job must grant `contents: read` and `id-token: write` on every trigger, pull requests included. Only the push
   and tailnet jobs use `id-token`.
+- `pull-requests: read` is optional. With it, `declare` tells the service which pull request each change to
+  the storekeeper file arrived through and who approved it. `declare` has every permission the calling job
+  grants, so grant no more than these three.
 - The calling job must name no `environment`, which would change the OIDC subject.
 - The repository must be private.
 
@@ -704,11 +708,16 @@ variables: `TS_STOREKEEPER_OAUTH_CLIENT_ID`, `TS_STOREKEEPER_AUDIENCE`, `STOREKE
 
 | Job | Runs on | When | Does |
 |---|---|---|---|
-| `declare` | `ubuntu-latest` | pusher runs | sends the storekeeper file to the service |
+| `declare` | `ubuntu-latest` | pusher runs | sends the storekeeper file to the service, with the commits that changed it |
 | `plan` | `ubuntu-latest` | always | checks the storekeeper file; a refused file builds nothing |
 | `build <name>` | `mkmba-x64` | always | unit tests, then instrumented tests on an emulator for apps that name a task for them, then the bundle task |
 | `push <name>` | `mkmba-x64` | pusher runs, apps with an `upload_key_version` | writes the unsigned bundle and its record |
 | `report` | `ubuntu-latest` | pusher runs, whatever happened before | sends each app's result to the service |
+
+`declare` asks the service for the commit whose storekeeper file it last accepted, and sends each commit that
+changed the file since then, oldest first: at most the newest 20. When the service has accepted none, or that
+commit's history cannot be read, it sends only the run's own commit, if that changed the file. The service only shows them, so a commit or
+pull request that cannot be read is left out with a warning, and the job carries on.
 
 A **pusher run** is a `push`, `schedule` or `workflow_dispatch` run on `refs/heads/main`. Every other run
 builds and tests only. No build or push job depends on the service: if a tailnet job fails because the

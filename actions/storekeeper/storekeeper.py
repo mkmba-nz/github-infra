@@ -35,6 +35,14 @@ VERSION_CODE_CEILING = 2_100_000_000
 # Seconds to wait before each further try of a call the service did not take.
 RETRY_DELAYS = (10, 20, 40, 60, 90)
 
+# What the declare job looks up about changes to the storekeeper file: at most
+# this many commits, the newest ones, in about this many seconds of GitHub calls.
+MAX_COMMITS = 20
+LOOKUP_SECONDS = 60
+LOOKUP_TIMEOUT = 10
+# Characters of an author's name or a commit's first line: no size of either fails the call.
+MAX_TEXT = 500
+
 # The emulator for instrumented tests, from the one system image on the runner.
 SYSTEM_IMAGE = "system-images;android-36;default;x86_64"
 AVD = "storekeeper"
@@ -230,19 +238,65 @@ def summary(text):
     append("GITHUB_STEP_SUMMARY", text)
 
 
+def github_request(path, accept):
+    """A request to GitHub's API for a path of the run's repository."""
+    return urllib.request.Request(
+        f"{env('GITHUB_API_URL')}/repos/{env('GITHUB_REPOSITORY')}/{path}", headers={
+            "Accept": accept,
+            "Authorization": f"Bearer {env('GH_TOKEN')}",
+        })
+
+
 def read_storekeeper_file():
     """The file's text at the run's commit, read as data through the API."""
-    url = (f"{env('GITHUB_API_URL')}/repos/{env('GITHUB_REPOSITORY')}/contents/"
-           f"{STOREKEEPER_FILE}?ref={env('GITHUB_SHA')}")
-    request = urllib.request.Request(url, headers={
-        "Accept": "application/vnd.github.raw+json",
-        "Authorization": f"Bearer {env('GH_TOKEN')}",
-    })
+    request = github_request(f"contents/{STOREKEEPER_FILE}?ref={env('GITHUB_SHA')}",
+                             "application/vnd.github.raw+json")
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.read().decode("utf-8")
     except (urllib.error.URLError, UnicodeDecodeError) as error:
         raise Failure(f"cannot read {STOREKEEPER_FILE} at {env('GITHUB_SHA')}: {error}") from error
+
+
+def warning(text):
+    print(f"::warning::{one_line(text)}")
+
+
+def github(path, deadline):
+    """GitHub's JSON answer for a path of the run's repository, asked before the deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Failure(f"looking up commits took over {LOOKUP_SECONDS} seconds")
+    request = github_request(path, "application/vnd.github+json")
+    with urllib.request.urlopen(request, timeout=min(LOOKUP_TIMEOUT, remaining)) as response:
+        return json.load(response)
+
+
+def file_history(sha, deadline):
+    """The newest commits up to `sha` that changed the storekeeper file, newest first."""
+    query = urllib.parse.urlencode({"sha": sha, "path": STOREKEEPER_FILE, "per_page": 100})
+    return github(f"commits?{query}", deadline)
+
+
+def pull_request(sha, deadline):
+    """The number of the merged pull request a commit arrived through, or None."""
+    merged = [pull for pull in github(f"commits/{sha}/pulls?per_page=100", deadline)
+              if pull["merged_at"] and pull["base"]["ref"] == env("GITHUB_REF_NAME")]
+    return min(merged, key=lambda pull: pull["merged_at"])["number"] if merged else None
+
+
+def approvers(number, deadline):
+    """The logins whose approving review a pull request has."""
+    states = {}
+    # Oldest first: a reviewer's later verdict replaces an earlier one.
+    for page in range(1, 6):
+        reviews = github(f"pulls/{number}/reviews?per_page=100&page={page}", deadline)
+        for review in reviews:
+            if review["user"] and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                states[review["user"]["login"]] = review["state"]
+        if len(reviews) < 100:
+            return [login for login, state in states.items() if state == "APPROVED"]
+    raise Failure(f"pull request {number} has too many reviews to read")
 
 
 def oidc_token(audience):
@@ -635,15 +689,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def call(route, body):
-    """The service's answer to one call, retried while it cannot be reached."""
+def call(route, body=None, delays=None, timeout=60):
+    """The service's answer to one call, retried while it cannot be reached.
+
+    A call with a body is a POST, and one without is a GET.
+    """
     # From an organisation variable, which a repository's own can override: a
     # token is only ever sent to a tailnet node of the service's name.
     url = env("SK_SERVICE_URL").rstrip("/")
     if not re.fullmatch(r"https://storekeeper\.[a-z0-9-]+\.ts\.net", url):
         raise Failure("the STOREKEEPER_URL variable is not the service's tailnet URL")
     opener = urllib.request.build_opener(NoRedirect)
-    delays = list(RETRY_DELAYS)
+    delays = list(RETRY_DELAYS if delays is None else delays)
     while True:
         try:
             try:
@@ -651,11 +708,14 @@ def call(route, body):
             except (urllib.error.URLError, http.client.HTTPException, OSError,
                     ValueError, KeyError) as error:
                 raise OSError(f"no OIDC token from GitHub: {error}") from None
-            request = urllib.request.Request(
-                f"{url}/api/workflow/{route}", data=json.dumps(body).encode(),
-                headers={"Authorization": f"Bearer {token}",
-                         "Content-Type": "application/json", "Accept": "application/json"})
-            with opener.open(request, timeout=60) as response:
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            data = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body).encode()
+            request = urllib.request.Request(f"{url}/api/workflow/{route}", data=data,
+                                             headers=headers)
+            with opener.open(request, timeout=timeout) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             reason = f"HTTP {error.code}: {error.read(2000).decode(errors='replace')!r}"
@@ -682,8 +742,87 @@ def deliver(route, body):
         raise Failure("the service answered that this run failed; see the summary")
 
 
+def accepted_commit():
+    """The commit whose storekeeper file the service last accepted, or None."""
+    try:
+        answer = call("declarations", delays=(5,), timeout=LOOKUP_TIMEOUT)
+        if not isinstance(answer, dict) or "commit" not in answer:
+            raise Failure("the service's answer has no 'commit'")
+        commit = answer["commit"]
+        return None if commit is None else string(commit, "commit", r"[0-9a-f]{40}")
+    except Exception as error:
+        warning(f"cannot ask the service which commit it last accepted: {error}")
+        return None
+
+
+def changes():
+    """The commits that changed the storekeeper file since the accepted one, oldest first.
+
+    The service only shows them, so this never raises: it returns what it could find.
+    Their text is anyone's, and only ever goes out as JSON.
+    """
+    found = []
+    try:
+        accepted = accepted_commit()
+        head = env("GITHUB_SHA")
+        # Nothing is new. With no accepted commit, None, this does not match.
+        if accepted == head:
+            return []
+        deadline = time.monotonic() + LOOKUP_SECONDS
+        history = file_history(head, deadline)
+        older = None
+        # One page of each history is enough: a commit too old to be on the accepted
+        # commit's page is too old to be on the run's.
+        if accepted:
+            try:
+                older = {commit["sha"] for commit in file_history(accepted, deadline)}
+            except Exception as error:
+                warning(f"cannot read the history of the accepted commit {accepted}: {error}")
+        if older is None:
+            # With nothing to count from, only the run's own commit, if it changed the file.
+            new = [commit for commit in history if commit["sha"] == head]
+        else:
+            new = [commit for commit in history if commit["sha"] not in older]
+        if len(new) > MAX_COMMITS:
+            warning(f"sending only the newest {MAX_COMMITS} commits that changed the file")
+        # Newest first until the end, so that the time limit costs the oldest their pull requests.
+        for commit in new[:MAX_COMMITS]:
+            login = (commit["author"] or {}).get("login")
+            lines = commit["commit"]["message"].splitlines()
+            found.append({
+                "sha": commit["sha"],
+                "author": (login or commit["commit"]["author"]["name"])[:MAX_TEXT],
+                "message": lines[0][:MAX_TEXT] if lines else "",
+                "pull_request": None,
+                "approvers": [],
+            })
+        approved = {}
+        for entry in found:
+            try:
+                number = entry["pull_request"] = pull_request(entry["sha"], deadline)
+                if number is not None:
+                    if number not in approved:
+                        # Stays empty if the read fails: it is not tried again.
+                        approved[number] = []
+                        approved[number] = approvers(number, deadline)
+                    entry["approvers"] = approved[number]
+            except Exception as error:
+                warning(f"cannot read the pull request of {entry['sha']} or its reviews: {error}")
+                # A refusal, a rate limit or the time limit would meet every other commit too.
+                refused = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
+                if refused:
+                    warning("the calling job may not grant pull-requests: read, "
+                            "or GitHub's rate limit is reached")
+                if refused or time.monotonic() >= deadline:
+                    break
+    except Exception as error:
+        warning(f"cannot find the commits that changed {STOREKEEPER_FILE}: {error}")
+    return found[::-1]
+
+
 def declare():
-    deliver("declarations", {"storekeeper_file": read_storekeeper_file()})
+    text = read_storekeeper_file()
+    deliver("declarations", {"storekeeper_file": text, "commits": changes()})
 
 
 def results(apps, states):

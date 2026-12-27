@@ -449,13 +449,10 @@ class CallTest(unittest.TestCase):
             except storekeeper.Failure as failure:
                 return str(failure), token.call_count
 
-    def error(self, status):
-        return urllib.error.HTTPError("u", status, "", {}, io.BytesIO(b"why"))
-
     def test_retries_with_a_new_token_while_unreachable(self):
         answer = io.BytesIO(b'{"failed": false}')
-        self.assertEqual(({"failed": False}, 2), self.call(self.error(503), answer))
-        message, tries = self.call(urllib.error.URLError("down"), self.error(503))
+        self.assertEqual(({"failed": False}, 2), self.call(http_error(503), answer))
+        message, tries = self.call(urllib.error.URLError("down"), http_error(503))
         self.assertEqual(2, tries)
         self.assertIn("could not be reached", message)
 
@@ -466,10 +463,184 @@ class CallTest(unittest.TestCase):
             self.assertEqual(0, tries)
             self.assertIn("STOREKEEPER_URL", message)
 
+    def test_a_call_without_a_body_is_a_get(self):
+        opener = mock.Mock()
+        opener.open.return_value = io.BytesIO(b'{"commit": null}')
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(storekeeper, "oidc_token", return_value="t") as token, \
+                mock.patch.dict(os.environ, {"SK_SERVICE_URL": self.URL}):
+            self.assertEqual({"commit": None}, storekeeper.call("declarations"))
+        request = opener.open.call_args.args[0]
+        self.assertEqual(("GET", None), (request.get_method(), request.data))
+        token.assert_called_once_with("storekeeper")
+
     def test_a_refusal_is_not_retried(self):
-        message, tries = self.call(self.error(403))
+        message, tries = self.call(http_error(403))
         self.assertEqual(1, tries)
         self.assertIn("refused the call: HTTP 403", message)
+
+
+def http_error(status):
+    return urllib.error.HTTPError("u", status, "", {}, io.BytesIO(b"why"))
+
+
+def sha(letter):
+    return letter * 40
+
+
+class DeclareTest(unittest.TestCase):
+    """The declare command, with stand-ins for GitHub's API and the service."""
+
+    OLD, FIRST, SECOND = sha("a"), sha("b"), sha("c")
+
+    def commit(self, identity, message="change\n\nbody", login="octocat"):
+        return {"sha": identity, "author": {"login": login} if login else None,
+                "commit": {"message": message, "author": {"name": "A Name"}}}
+
+    def setUp(self):
+        self.accepted = self.OLD
+        self.histories = {
+            self.SECOND: [self.commit(self.SECOND, '"$(id)" ${{ x }}\r\nbody', login=None),
+                          self.commit(self.FIRST), self.commit(self.OLD)],
+            self.OLD: [self.commit(self.OLD)],
+        }
+        self.pulls = [{"number": number, "merged_at": merged, "base": {"ref": base}}
+                      for number, merged, base in (
+                          (5, "2025-01-01T00:00:00Z", "other"), (6, "2026-02-01T00:00:00Z", "main"),
+                          (7, "2026-01-01T00:00:00Z", "main"), (8, None, "main"))]
+        self.reviews = [{"user": {"login": user}, "state": state} for user, state in (
+            ("yes", "APPROVED"), ("yes", "COMMENTED"), ("changed", "APPROVED"),
+            ("changed", "CHANGES_REQUESTED"), ("gone", "DISMISSED"))]
+        self.errors = {}
+        self.asked = []
+        for patcher in (
+            mock.patch.dict(os.environ, {"GITHUB_SHA": self.SECOND, "GITHUB_REF_NAME": "main",
+                                         "GITHUB_API_URL": "https://api.example",
+                                         "GITHUB_REPOSITORY": "org/app", "GH_TOKEN": "t"}),
+            mock.patch.object(storekeeper, "read_storekeeper_file", return_value="file"),
+            mock.patch.object(storekeeper, "call", self.call),
+            mock.patch.object(storekeeper, "append"),
+            mock.patch.object(urllib.request, "urlopen", self.urlopen),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def call(self, route, body=None, **_):
+        if body is None:
+            if isinstance(self.accepted, Exception):
+                raise self.accepted
+            return {"commit": self.accepted}
+        self.body = body
+        return {"failed": False, "summary": "ok"}
+
+    def urlopen(self, request, timeout):
+        path = request.full_url.removeprefix("https://api.example/repos/org/app/")
+        self.asked.append(path)
+        for part, error in self.errors.items():
+            if part in path:
+                raise error
+        if path.startswith("commits?"):
+            query = urllib.parse.parse_qs(path.partition("?")[2])
+            self.assertEqual([".mkmba/storekeeper.yaml"], query["path"])
+            answer = self.histories[query["sha"][0]]
+        elif "/reviews?" in path:
+            answer = self.reviews
+        else:
+            answer = self.pulls
+        return io.BytesIO(json.dumps(answer).encode())
+
+    def declare(self):
+        output = io.StringIO()
+        self.body = None
+        with contextlib.redirect_stdout(output):
+            storekeeper.declare()
+        self.assertEqual("file", self.body["storekeeper_file"])
+        return self.body["commits"], output.getvalue()
+
+    def test_commits_sent_and_their_order(self):
+        commits, output = self.declare()
+        self.assertEqual([
+            {"sha": self.FIRST, "author": "octocat", "message": "change", "pull_request": 7,
+             "approvers": ["yes"]},
+            {"sha": self.SECOND, "author": "A Name", "message": '"$(id)" ${{ x }}',
+             "pull_request": 7, "approvers": ["yes"]},
+        ], commits)
+        self.assertNotIn("::warning::", output)
+        self.assertEqual(1, sum("/reviews" in path for path in self.asked))
+
+    def test_long_text_is_cut(self):
+        self.histories[self.SECOND][1] = self.commit(self.FIRST, "m" * 9000, login=None)
+        self.histories[self.SECOND][1]["commit"]["author"]["name"] = "n" * 9000
+        first = self.declare()[0][0]
+        self.assertEqual(("n" * 500, "m" * 500), (first["author"], first["message"]))
+
+    def test_nothing_new(self):
+        self.accepted = self.SECOND
+        self.assertEqual([], self.declare()[0])
+        self.assertEqual([], self.asked)
+
+    def test_only_the_newest_commits(self):
+        with mock.patch.object(storekeeper, "MAX_COMMITS", 1):
+            commits, output = self.declare()
+        self.assertEqual([self.SECOND], [c["sha"] for c in commits])
+        self.assertIn("::warning::", output)
+
+    def test_null_commit(self):
+        self.accepted = None
+        self.assertEqual([self.SECOND], [c["sha"] for c in self.declare()[0]])
+        # The run's commit did not change the file: nothing is sent.
+        self.histories[self.SECOND] = self.histories[self.SECOND][1:]
+        self.assertEqual([], self.declare()[0])
+
+    def test_failed_get_or_unknown_commit(self):
+        for accepted, error in ((storekeeper.Failure("down"), {}), ("not a sha", {}),
+                                (self.OLD, {f"sha={self.OLD}": http_error(404)})):
+            self.accepted, self.errors = accepted, error
+            commits, output = self.declare()
+            self.assertEqual([self.SECOND], [c["sha"] for c in commits])
+            self.assertIn("::warning::", output)
+
+    def test_no_access_to_pull_requests(self):
+        self.errors = {"/pulls": http_error(403)}
+        commits, output = self.declare()
+        self.assertEqual([(self.FIRST, None, []), (self.SECOND, None, [])],
+                         [(c["sha"], c["pull_request"], c["approvers"]) for c in commits])
+        self.assertIn("pull-requests: read", output)
+        self.assertEqual(1, sum("/pulls" in path for path in self.asked))
+
+    def test_reviews_that_time_out(self):
+        self.errors = {"/reviews": TimeoutError("slow")}
+        commits, output = self.declare()
+        self.assertEqual([(7, []), (7, [])],
+                         [(c["pull_request"], c["approvers"]) for c in commits])
+        self.assertIn("slow", output)
+
+    def test_too_many_reviews(self):
+        self.reviews = [{"user": {"login": "yes"}, "state": "APPROVED"}] * 100
+        commits, output = self.declare()
+        self.assertEqual([(7, []), (7, [])],
+                         [(c["pull_request"], c["approvers"]) for c in commits])
+        self.assertEqual(5, sum("/reviews" in path for path in self.asked))
+        self.assertEqual(1, output.count("::warning::"))
+
+    def test_answer_without_a_commit(self):
+        for answer in ({}, []):
+            with mock.patch.object(storekeeper, "call", return_value=answer), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(storekeeper.accepted_commit())
+            self.assertIn("the service's answer has no 'commit'", output.getvalue())
+
+    def test_github_failing(self):
+        for error in (http_error(429), urllib.error.URLError("down")):
+            self.errors = {"commits": error}
+            commits, output = self.declare()
+            self.assertEqual([], commits)
+            self.assertIn("::warning::", output)
+
+    def test_time_limit(self):
+        with mock.patch.object(storekeeper, "LOOKUP_SECONDS", 0):
+            self.assertEqual([], self.declare()[0])
+        self.assertEqual([], self.asked)
 
 
 class ResultsTest(unittest.TestCase):

@@ -24,9 +24,10 @@ jobs:
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
+    # No permissions block, on purpose: the job has what the calling job grants, which is
+    # contents: read, id-token: write and, optionally, pull-requests: read (to say which
+    # pull request changed the storekeeper file). Naming pull-requests here would stop the
+    # workflow from starting for every caller that does not grant it.
     steps:
       - uses: mkmba-nz/github-infra/actions/storekeeper@main
         with:
