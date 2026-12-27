@@ -6,6 +6,7 @@ that no value from a caller's storekeeper file is ever part of a script.
 """
 
 import base64
+import contextlib
 import glob
 import hashlib
 import http.client
@@ -13,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -34,6 +36,15 @@ VERSION_CODE_CEILING = 2_100_000_000
 
 # Seconds to wait before each further try of a call the service did not take.
 RETRY_DELAYS = (10, 20, 40, 60, 90)
+
+# The emulator for instrumented tests, from the one system image on the runner.
+SYSTEM_IMAGE = "system-images;android-36;default;x86_64"
+AVD = "storekeeper"
+EMULATOR_PORT = 5554
+# Seconds: how long it may take to boot, how often that is asked, and how long it has to stop.
+BOOT_TIMEOUT = 300
+BOOT_POLL = 5
+STOP_TIMEOUT = 30
 
 NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 APPLICATION_ID = r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+"
@@ -151,8 +162,8 @@ def parse(text):
             entry["android"],
             where,
             ("application_id", "unit_test_task", "bundle_task", "bundle_path"),
-            ("upload_key_version", "store_account", "gradle_properties",
-             "version_code_offset", "production"),
+            ("instrumented_test_task", "upload_key_version", "store_account",
+             "gradle_properties", "version_code_offset", "production"),
         )
         app = {
             "name": name,
@@ -162,10 +173,15 @@ def parse(text):
             "unit_test_task": string(android["unit_test_task"], f"{where}.unit_test_task", TASK),
             "bundle_task": string(android["bundle_task"], f"{where}.bundle_task", TASK),
             "bundle_path": relative_path(android["bundle_path"], f"{where}.bundle_path"),
+            "instrumented_test_task": "",
             "upload_key_version": "",
             "gradle_properties": {},
             "version_code_offset": 0,
         }
+        # As the service does, a key with no value counts as absent.
+        if android.get("instrumented_test_task") is not None:
+            app["instrumented_test_task"] = string(
+                android["instrumented_test_task"], f"{where}.instrumented_test_task", TASK)
         if "upload_key_version" in android:
             app["upload_key_version"] = string(
                 android["upload_key_version"], f"{where}.upload_key_version", UUID)
@@ -433,6 +449,79 @@ def finish():
     summary(f"Duration: {int(time.time()) - int(env('SK_STARTED'))} seconds")
 
 
+# The emulator
+
+
+def wait_for_boot(process):
+    deadline = time.monotonic() + BOOT_TIMEOUT
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise Failure(f"it exited with status {process.returncode}")
+        try:
+            booted = subprocess.run(
+                ["adb", "-s", f"emulator-{EMULATOR_PORT}", "shell", "getprop",
+                 "sys.boot_completed"], capture_output=True, timeout=30).stdout.strip() == b"1"
+        except subprocess.TimeoutExpired:
+            booted = False
+        if booted:
+            return
+        time.sleep(BOOT_POLL)
+    raise Failure(f"it had not booted after {BOOT_TIMEOUT} seconds")
+
+
+def stop(process):
+    """Ends the emulator and every process it started."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=STOP_TIMEOUT)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+@contextlib.contextmanager
+def emulator(name):
+    """A booted Android emulator, stopped on the way out."""
+    # work() makes the parent directory: the virtual device's home, outside the checkout.
+    home = os.path.dirname(work("avd", AVD))
+    environment = {**os.environ, "ANDROID_AVD_HOME": home}
+    log_path = work("emulator.log")
+    process = None
+    try:
+        with open(log_path, "wb") as log:
+            # A file, not the step's output, which a process left behind would hold open.
+            output = {"stdout": log, "stderr": subprocess.STDOUT}
+            try:
+                # "no": the default hardware profile.
+                subprocess.run(
+                    ["avdmanager", "create", "avd", "--force", "--name", AVD,
+                     "--package", SYSTEM_IMAGE],
+                    env=environment, input=b"no\n", check=True, timeout=120, **output)
+                subprocess.run(["adb", "start-server"], check=True, timeout=60, **output)
+                # -accel on: without KVM it fails instead of booting very slowly.
+                process = subprocess.Popen(
+                    ["emulator", "-avd", AVD, "-port", str(EMULATOR_PORT), "-accel", "on",
+                     "-no-window", "-gpu", "swiftshader_indirect", "-no-audio",
+                     "-no-boot-anim", "-no-snapshot"],
+                    env=environment, stdin=subprocess.DEVNULL, start_new_session=True, **output)
+                wait_for_boot(process)
+                # Unlocks the screen, so that UI tests are not behind the lock screen.
+                subprocess.run(["adb", "-s", f"emulator-{EMULATOR_PORT}", "shell", "input",
+                                "keyevent", "82"], timeout=30, **output)
+            except (OSError, subprocess.SubprocessError, Failure) as error:
+                with open(log_path, encoding="utf-8", errors="replace") as handle:
+                    print(f"The emulator's log:\n{handle.read()}")
+                raise Failure(f"the emulator for {name} did not boot: {error}") from error
+        yield
+    finally:
+        if process:
+            stop(process)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["adb", "kill-server"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+
+
 def build():
     app = json.loads(env("SK_APP"))
     attempt = int(env("GITHUB_RUN_ATTEMPT"))
@@ -446,10 +535,17 @@ def build():
     properties = [f"-P{key}={value}" for key, value in app["gradle_properties"].items()]
     properties += [f"-Pstorekeeper.versionCode={code}",
                    f"-Pstorekeeper.applicationId={app['application_id']}"]
-    for task in (app["unit_test_task"], app["bundle_task"]):
+
+    def gradle(task, what="Gradle task"):
         if subprocess.run(["bash", "./gradlew", task, *properties],
                           cwd=project).returncode:
-            raise Failure(f"Gradle task {task} of {app['name']} failed")
+            raise Failure(f"{what} {task} of {app['name']} failed")
+
+    gradle(app["unit_test_task"])
+    if app.get("instrumented_test_task"):
+        with emulator(app["name"]):
+            gradle(app["instrumented_test_task"], "instrumented tests: Gradle task")
+    gradle(app["bundle_task"])
     if not os.path.isfile(bundle):
         raise Failure(f"the bundle task left no file at {app['path']}/{app['bundle_path']}")
 
