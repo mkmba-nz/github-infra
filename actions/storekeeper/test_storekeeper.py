@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -315,34 +316,100 @@ class BundleTest(unittest.TestCase):
             self.identity(manifest(PACKAGE, code()), "META-INF/CERT.RSA")
 
 
-class SigningJobTest(unittest.TestCase):
-    """What the signing job refuses before it asks for a token or touches a key, and its S3 calls."""
+class PushJobTest(unittest.TestCase):
+    """What the push job refuses and what it writes."""
 
     APP = {"name": "one", "application_id": "org.example.one", "version_code_offset": 0,
            "upload_key_version": "00000000-0000-4000-8000-000000000000"}
+    SUBJECT = "repo:org/app:ref:refs/heads/main"
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        environment = mock.patch.dict(os.environ, {
-            "RUNNER_TEMP": directory.name, "SK_APP": json.dumps(self.APP),
-            "GITHUB_RUN_NUMBER": "412", "GITHUB_RUN_ATTEMPT": "2"})
-        environment.start()
-        self.addCleanup(environment.stop)
+        claims = base64.urlsafe_b64encode(json.dumps({"sub": self.SUBJECT}).encode()).decode()
+        for patcher in (
+            mock.patch.dict(os.environ, {
+                "RUNNER_TEMP": directory.name, "SK_APP": json.dumps(self.APP),
+                "GITHUB_RUN_NUMBER": "412", "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_SHA": "0" * 40, "GITHUB_RUN_ID": "7"}),
+            mock.patch.object(storekeeper, "oidc_token", return_value=f"h.{claims.rstrip('=')}.s"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(storekeeper, "summary")
+        self.summary = patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def built(self, data=manifest(PACKAGE, code()), **change):
-        bundle = storekeeper.work("bundle", "one.aab")
-        with zipfile.ZipFile(bundle, "w") as archive:
+    def built(self, data=manifest(PACKAGE, code()), extra=(), **change):
+        self.bundle = storekeeper.work("bundle", "one.aab")
+        with zipfile.ZipFile(self.bundle, "w") as archive:
             archive.writestr("base/manifest/AndroidManifest.xml", data)
+            for name in extra:
+                archive.writestr(name, "x")
         storekeeper.write_state({
             "name": "one", "result": "built", "build_attempt": 1, "version_code": 41201,
-            "unsigned_sha256": storekeeper.sha256(bundle), **change})
+            "unsigned_sha256": storekeeper.sha256(self.bundle), **change})
+
+    def run_command(self, command, returncode=0, stderr="", only=""):
+        """The command's S3 calls, each with the bytes it wrote."""
+        calls = []
+
+        def run(arguments, **_):
+            def option(name):
+                return arguments[arguments.index(name) + 1]
+
+            body = None
+            if arguments[2] == "put-object":
+                with open(option("--body"), "rb") as handle:
+                    body = handle.read()
+            calls.append((arguments[2], option("--bucket"), option("--region"),
+                          option("--key"), body))
+            failed = option("--key").endswith(only)
+            return mock.Mock(returncode=returncode if failed else 0, stderr=stderr)
+
+        with mock.patch.object(storekeeper.subprocess, "run", run):
+            command()
+        return calls
+
+    def test_what_is_written(self):
+        self.built()
+        with open(self.bundle, "rb") as handle:
+            bundle = handle.read()
+        calls = self.run_command(storekeeper.push)
+        prefix = f"unsigned/{self.SUBJECT}/one/41201/"
+        where = ("put-object", "mkmba-storekeeper-mobile-builds-use2", "us-east-2")
+        self.assertEqual([(*where, prefix + "bundle.aab"), (*where, prefix + "record.json")],
+                         [call[:4] for call in calls])
+        self.assertEqual(bundle, calls[0][4])
+        self.assertEqual({
+            "mobile_app": "one", "platform": "android", "application_id": "org.example.one",
+            "version_code": 41201, "commit": "0" * 40, "run_id": 7, "run_attempt": 1,
+            "upload_key_version": self.APP["upload_key_version"],
+            "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+        }, json.loads(calls[1][4]))
+        self.assertEqual("pushed", storekeeper.read_states()["one"]["result"])
+        self.summary.assert_called_once_with(
+            "`one`: pushed, version code 41201, unsigned bundle SHA-256 "
+            f"`{hashlib.sha256(bundle).hexdigest()}`")
+
+    def test_a_repeat_writes_the_same_bytes(self):
+        self.built()
+        first = self.run_command(storekeeper.push)
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "3"}):
+            self.assertEqual(first, self.run_command(storekeeper.push))
+
+    def test_a_failed_write(self):
+        for file in ("bundle.aab", "record.json"):
+            self.built()
+            with self.assertRaisesRegex(storekeeper.Failure, f"cannot write .*{file}: down"):
+                self.run_command(storekeeper.push, 1, "down", only=file)
+            self.assertEqual("built", storekeeper.read_states()["one"]["result"])
 
     def refused(self, message):
-        with mock.patch.object(storekeeper, "oidc_token") as token:
+        with mock.patch.object(storekeeper.subprocess, "run") as run:
             with self.assertRaisesRegex(storekeeper.Failure, message):
-                storekeeper.sign()
-        token.assert_not_called()
+                storekeeper.push()
+        run.assert_not_called()
 
     def test_failed_or_missing_build(self):
         self.refused("did not produce a bundle")
@@ -364,43 +431,8 @@ class SigningJobTest(unittest.TestCase):
         self.refused("the build was given org.example.one")
         self.built(manifest(PACKAGE, code("7", 7)))
         self.refused("version code 7")
-
-    def test_the_bucket_and_region_of_each_s3_call(self):
-        self.built()
-        calls = []
-
-        def run(arguments, **_):
-            if arguments[0] == "jarsigner":
-                with open(arguments[arguments.index("-signedjar") + 1], "wb") as handle:
-                    handle.write(b"signed")
-            else:
-                calls.append(arguments)
-                if arguments[2] == "get-object":
-                    with open(arguments[arguments.index("--region") - 1], "w") as handle:
-                        json.dump({"keystore": "", "store_password": "s",
-                                   "key_password": "k", "key_alias": "a"}, handle)
-            return mock.Mock(returncode=0)
-
-        claims = base64.urlsafe_b64encode(b'{"sub": "subject"}').decode()
-        with mock.patch.object(storekeeper, "oidc_token", return_value=f"h.{claims}.s"), \
-                mock.patch.object(storekeeper.subprocess, "run", run), \
-                mock.patch.object(storekeeper, "summary"), \
-                mock.patch.dict(os.environ, {"GITHUB_SHA": "0" * 40, "GITHUB_RUN_ID": "1"}):
-            storekeeper.sign()
-
-        def option(arguments, name):
-            return arguments[arguments.index(name) + 1]
-
-        self.assertEqual([
-            ("get-object", "mkmba-storekeeper-keys-apse2", "ap-southeast-2",
-             "subject/one/00000000-0000-4000-8000-000000000000.json"),
-            ("put-object", "mkmba-storekeeper-mobile-builds-use2", "us-east-2",
-             "subject/one/41201/bundle.aab"),
-            ("put-object", "mkmba-storekeeper-mobile-builds-use2", "us-east-2",
-             "subject/one/41201/record.json"),
-        ], [(a[2], option(a, "--bucket"), option(a, "--region"), option(a, "--key"))
-            for a in calls])
-
+        self.built(extra=("META-INF/CERT.RSA",))
+        self.refused("already signed")
 
 class CallTest(unittest.TestCase):
     URL = "https://storekeeper.example.ts.net"
@@ -443,15 +475,15 @@ class CallTest(unittest.TestCase):
 class ResultsTest(unittest.TestCase):
     def test_results(self):
         apps = [{"name": n, "upload_key_version": k} for n, k in
-                (("signed", "v"), ("unsigned", "v"), ("built", ""), ("lost", ""))]
+                (("pushed-app", "v"), ("not-pushed", "v"), ("built", ""), ("lost", ""))]
         states = {
-            "signed": {"result": "signed", "version_code": 101},
-            "unsigned": {"result": "built", "version_code": 101},
+            "pushed-app": {"result": "pushed", "version_code": 101},
+            "not-pushed": {"result": "built", "version_code": 101},
             "built": {"result": "built"},
         }
         self.assertEqual([
-            {"name": "signed", "result": "signed", "version_code": 101},
-            {"name": "unsigned", "result": "failed"},
+            {"name": "pushed-app", "result": "pushed", "version_code": 101},
+            {"name": "not-pushed", "result": "failed"},
             {"name": "built", "result": "built"},
             {"name": "lost", "result": "failed"},
         ], storekeeper.results(apps, states))

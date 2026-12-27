@@ -6,19 +6,16 @@ description: |
 
 inputs:
   command:
-    description: "plan, start, start-build, finish, build, sign-check, sign, declare or report."
+    description: "plan, start, start-build, finish, build, push, declare or report."
     required: true
 
 outputs:
   apps:
     description: "plan: the Android mobile apps to build, as JSON."
     value: ${{ steps.run.outputs.apps }}
-  signing:
+  push:
     description: "plan: the mobile apps that name an upload key version, as JSON."
-    value: ${{ steps.run.outputs.signing }}
-  signed:
-    description: "sign-check: true when an earlier attempt already signed."
-    value: ${{ steps.run.outputs.signed }}
+    value: ${{ steps.run.outputs.push }}
 
 runs:
   using: composite

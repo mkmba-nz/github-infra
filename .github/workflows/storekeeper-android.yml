@@ -1,15 +1,18 @@
 name: storekeeper-android
 
-# Builds, tests, signs and hands off every Android mobile app a repository's
+# Builds, tests and pushes every Android mobile app a repository's
 # .mkmba/storekeeper.yaml declares, and reports to storekeeper. See "storekeeper-android.yml"
 # in .github/workflows/README.md.
 #
-# This file's path on main is pinned by the signing role's trust policy, by the tailnet
+# It neither signs nor waits for signing: the service has the signer sign a mobile build
+# after the run, so a run can pass and its signing still fail.
+#
+# This file's path on main is pinned by the pusher role's trust policy, by the tailnet
 # identity and by the service: renaming or moving it breaks all three.
 #
-# Rules that keep the upload key away from an app source's code:
-#   - only the tailnet jobs and the signing job may ask for an OIDC token;
-#   - neither of them checks out the caller's repository;
+# Rules that keep the roles away from an app source's code:
+#   - only the tailnet jobs and the push job may ask for an OIDC token;
+#   - none of them checks out the caller's repository;
 #   - a value from the storekeeper file reaches a step only through `env`.
 on:
   workflow_call:
@@ -17,7 +20,7 @@ on:
 jobs:
   declare:
     name: declare
-    # The same condition as `report` and `sign`: the only runs that sign or call.
+    # The same condition as `report` and `push`: the only runs that push or call.
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -57,7 +60,7 @@ jobs:
       contents: read
     outputs:
       apps: ${{ steps.plan.outputs.apps }}
-      signing: ${{ steps.plan.outputs.signing }}
+      push: ${{ steps.plan.outputs.push }}
     steps:
       - uses: mkmba-nz/github-infra/actions/storekeeper@main
         with:
@@ -91,14 +94,14 @@ jobs:
       contents: read
     env:
       SK_APP: ${{ toJSON(matrix.app) }}
-      SK_SIGNING_RUN: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
+      SK_PUSH_RUN: ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
     steps:
       - uses: mkmba-nz/github-infra/actions/storekeeper@main
         with:
           command: start-build
 
       # Replaces an earlier attempt's state now, in case this instance is lost.
-      - if: env.SK_SIGNING_RUN == 'true'
+      - if: env.SK_PUSH_RUN == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: storekeeper-state-${{ matrix.app.name }}
@@ -116,7 +119,7 @@ jobs:
         with:
           command: build
 
-      - if: env.SK_SIGNING_RUN == 'true' && matrix.app.upload_key_version != ''
+      - if: env.SK_PUSH_RUN == 'true' && matrix.app.upload_key_version != ''
         uses: actions/upload-artifact@v7
         with:
           name: storekeeper-bundle-${{ matrix.app.name }}
@@ -126,7 +129,7 @@ jobs:
           overwrite: true
           retention-days: 30
 
-      - if: always() && env.SK_SIGNING_RUN == 'true'
+      - if: always() && env.SK_PUSH_RUN == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: storekeeper-state-${{ matrix.app.name }}
@@ -140,18 +143,18 @@ jobs:
         with:
           command: finish
 
-  # Holds the upload key: no checkout of the caller's repository and none of its code.
-  sign:
-    name: sign ${{ matrix.app.name }}
+  # Holds the pusher role: no checkout of the caller's repository and none of its code.
+  push:
+    name: push ${{ matrix.app.name }}
     needs: [plan, build]
-    # !cancelled(): one mobile app's failed build must not stop another's signing.
+    # !cancelled(): one mobile app's failed build must not stop another's push.
     if: >-
-      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.signing != '[]' &&
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.push != '[]' &&
       github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)
     strategy:
       fail-fast: false
       matrix:
-        app: ${{ fromJSON(needs.plan.outputs.signing) }}
+        app: ${{ fromJSON(needs.plan.outputs.push) }}
     runs-on: mkmba-x64
     timeout-minutes: 15
     permissions:
@@ -168,32 +171,22 @@ jobs:
           name: storekeeper-state-${{ matrix.app.name }}
           path: ${{ runner.temp }}/storekeeper/state
 
-      - name: Check what the build job reported
-        id: check
-        uses: mkmba-nz/github-infra/actions/storekeeper@main
-        with:
-          command: sign-check
-
-      - if: steps.check.outputs.signed == 'false'
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
           name: storekeeper-bundle-${{ matrix.app.name }}
           path: ${{ runner.temp }}/storekeeper/bundle
 
-      - if: steps.check.outputs.signed == 'false'
-        uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::${{ vars.mkmba_corp_account_id }}:role/services/github/storekeeper-signing
+          role-to-assume: arn:aws:iam::${{ vars.mkmba_corp_account_id }}:role/services/github/storekeeper-pusher
           aws-region: us-east-2
 
-      - name: Sign and hand off
-        if: steps.check.outputs.signed == 'false'
+      - name: Push
         uses: mkmba-nz/github-infra/actions/storekeeper@main
         with:
-          command: sign
+          command: push
 
-      - if: steps.check.outputs.signed == 'false'
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: storekeeper-state-${{ matrix.app.name }}
           path: ${{ runner.temp }}/storekeeper/state/${{ matrix.app.name }}.json
@@ -209,7 +202,7 @@ jobs:
   report:
     name: report
     # declare is here only so that the run's start reaches the service before its end.
-    needs: [declare, plan, build, sign]
+    needs: [declare, plan, build, push]
     # always(): a failed or cancelled build must be reported too, and a failed declare
     # must not stop the report.
     if: always() && github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name)

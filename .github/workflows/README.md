@@ -655,11 +655,14 @@ to `main` that touch that directory or this workflow.
 
 # `storekeeper-android.yml`
 
-Builds, tests and signs every Android mobile app that an app source's storekeeper file,
-`.mkmba/storekeeper.yaml`, declares, hands the signed mobile builds to the `storekeeper` service, and reports
-to it. The caller holds no signing or hand-off logic and no secret.
+Builds and tests every Android mobile app that an app source's storekeeper file,
+`.mkmba/storekeeper.yaml`, declares, pushes the unsigned bundles to the `storekeeper` service, and reports
+to it. The caller holds no push logic and no secret.
 
-Renaming or moving this file breaks the signing role's trust policy, the tailnet identity and the service's
+The workflow neither signs nor waits for signing. The service has the signer sign a mobile build after the
+run, so a run can pass and its signing still fail.
+
+Renaming or moving this file breaks the pusher role's trust policy, the tailnet identity and the service's
 configuration, which all pin `mkmba-nz/github-infra/.github/workflows/storekeeper-android.yml@refs/heads/main`.
 
 ## Usage
@@ -686,7 +689,7 @@ jobs:
 ```
 
 - Call it from **one** workflow file in a repository: version codes come from that workflow's run number.
-- The calling job must grant both permissions on every trigger, pull requests included. Only the signing
+- The calling job must grant both permissions on every trigger, pull requests included. Only the push
   and tailnet jobs use `id-token`.
 - The calling job must name no `environment`, which would change the OIDC subject.
 - The repository must be private.
@@ -701,15 +704,26 @@ variables: `TS_STOREKEEPER_OAUTH_CLIENT_ID`, `TS_STOREKEEPER_AUDIENCE`, `STOREKE
 
 | Job | Runs on | When | Does |
 |---|---|---|---|
-| `declare` | `ubuntu-latest` | signing runs | sends the storekeeper file to the service |
+| `declare` | `ubuntu-latest` | pusher runs | sends the storekeeper file to the service |
 | `plan` | `ubuntu-latest` | always | checks the storekeeper file; a refused file builds nothing |
 | `build <name>` | `mkmba-x64` | always | unit tests, then instrumented tests on an emulator for apps that name a task for them, then the bundle task |
-| `sign <name>` | `mkmba-x64` | signing runs, apps with an `upload_key_version` | signs and writes the mobile build and its record |
-| `report` | `ubuntu-latest` | signing runs, whatever happened before | sends each app's result to the service |
+| `push <name>` | `mkmba-x64` | pusher runs, apps with an `upload_key_version` | writes the unsigned bundle and its record |
+| `report` | `ubuntu-latest` | pusher runs, whatever happened before | sends each app's result to the service |
 
-A **signing run** is a `push`, `schedule` or `workflow_dispatch` run on `refs/heads/main`. Every other run
-builds and tests only. No build or signing job depends on the service: if a tailnet job fails because the
+A **pusher run** is a `push`, `schedule` or `workflow_dispatch` run on `refs/heads/main`. Every other run
+builds and tests only. No build or push job depends on the service: if a tailnet job fails because the
 service is down, re-run the failed jobs.
+
+## What is pushed
+
+For each mobile app with an `upload_key_version`, the `push` job checks the bundle against what the build
+job reported and was given, then writes two objects to the mobile builds bucket, the bundle first:
+
+- `unsigned/<area>/<mobile app>/<version code>/bundle.aab`: the unsigned bundle, unchanged
+- `unsigned/<area>/<mobile app>/<version code>/record.json`: what the bundle is, with its SHA-256
+
+`<area>` is the job's OIDC subject. The job reports `pushed` for the app; an app with no upload key reports
+`built`, and any failure `failed`.
 
 ## What the build is given
 
@@ -734,7 +748,7 @@ android {
 ```
 
 The bundle is expected at `bundle_path`, relative to `app_source.path`, after the bundle task. It must be
-unsigned: do not configure a release signing config. The signing job refuses a bundle that is signed, or
+unsigned: do not configure a release signing config. The push job refuses a bundle that is signed, or
 whose application ID or version code differs from what the build was given.
 
 No Gradle or SDK cache is used.
@@ -746,8 +760,8 @@ runs the task with it as the connected device, and stops it before the bundle ta
 trigger, pull requests included. The emulator runs `system-images;android-36;default;x86_64` (Android 16,
 no Google APIs) with no window and the default hardware profile.
 
-The app's build fails, and nothing is signed, if a test fails or if the emulator exits early or has not booted
-within 5 minutes. In the second case the log shows the emulator's own output.
+The app's build fails, and nothing is pushed, if a test fails or if the emulator exits early or has not
+booted within 5 minutes. In the second case the log shows the emulator's own output.
 
 So that the task works, the Gradle build must:
 
@@ -762,7 +776,7 @@ So that the task works, the Gradle build must:
 re-run therefore gets a higher one. GitHub restarts run numbers if the calling workflow file is renamed or
 replaced; raise `version_code_offset` then.
 
-A re-run that reaches an app already signed by an earlier attempt leaves that mobile build as it is.
+A re-run of the `push` job for a bundle that an earlier attempt pushed writes the same bytes again.
 
 ## The storekeeper file
 
@@ -778,7 +792,7 @@ mobile_apps:
       instrumented_test_task: connectedDebugAndroidTest # optional: run on an emulator
       bundle_task: bundleRelease          # required
       bundle_path: app/build/outputs/bundle/release/app-release.aab  # required, from app_source.path
-      upload_key_version: 00000000-0000-4000-8000-000000000000       # optional: without it, not signed
+      upload_key_version: 00000000-0000-4000-8000-000000000000       # optional: without it, not pushed
       store_account: example-play         # optional: without it, never published
       gradle_properties:                  # optional: string values
         flavour: one
