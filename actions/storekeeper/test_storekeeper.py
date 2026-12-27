@@ -36,6 +36,88 @@ mobile_apps:
 """
 
 
+ACCOUNTS = """
+store_accounts:
+  - name: first
+    store: google-play
+    service_account: publisher@first.iam.gserviceaccount.com
+    workload_identity_provider: projects/1/locations/global/workloadIdentityPools/pool/providers/aws
+    repositories:
+      - repository: example/one
+        application_ids: [org.example.one, org.example.two]
+      - repository: example/three
+        application_ids: [org.example.three]
+  - name: second
+    store: google-play
+    service_account: publisher@second.iam.gserviceaccount.com
+    workload_identity_provider: projects/2/locations/global/workloadIdentityPools/pool/providers/aws
+"""
+
+
+class StoreAccountsTest(unittest.TestCase):
+    def test_accepted_beside_mobile_apps_and_alone(self):
+        self.assertEqual(["example-one"], [app["name"] for app in storekeeper.parse(GOOD + ACCOUNTS)])
+        self.assertEqual([], storekeeper.parse(ACCOUNTS))
+        self.assertEqual(1, len(storekeeper.parse(GOOD + "store_accounts:\n")))
+        for empty in ("app_source:", "mobile_apps:", "mobile_apps: []"):
+            with self.subTest(empty=empty):
+                self.assertEqual([], storekeeper.parse(f"{empty}\n{ACCOUNTS}"))
+
+    def test_left_out_app_keys(self):
+        self.assertEqual([], storekeeper.parse("store_accounts: []\n"))
+        for text, message in (
+            ("store_accounts:\n", "app_source is required"),
+            ("app_source: {}\n" + ACCOUNTS, "app_source is required"),
+        ):
+            with self.subTest(text=text[:30]):
+                with self.assertRaisesRegex(storekeeper.Failure, message):
+                    storekeeper.parse(text)
+
+    def test_unique_only_within_their_scope_and_ten_accounts(self):
+        again = "    repositories:\n      - repository: example/one\n        application_ids: [org.example.one]\n"
+        storekeeper.parse(ACCOUNTS + again)
+        ten = "".join(
+            f"  - {{name: a{n}, store: google-play, service_account: p@a{n}.iam.gserviceaccount.com, "
+            "workload_identity_provider: projects/1/locations/global/workloadIdentityPools/p/providers/p}\n"
+            for n in range(10))
+        self.assertEqual([], storekeeper.parse("store_accounts:\n" + ten))
+
+    def test_refused(self):
+        for old, new, message in (
+            ("store_accounts:", "mobile_apps: [{name: app}]\nstore_accounts:", "app_source is required"),
+            ("store_accounts:", "app_source: false\nstore_accounts:", "mobile_apps is required"),
+            ("store_accounts:", "mobile_apps: 0\nstore_accounts:", "app_source is required"),
+            ("  - name: second", "  - name: second\n    owner: example/one", "unknown key owner"),
+            ("store_accounts:", "owner: example/one\nstore_accounts:", "unknown key owner"),
+            ("example/three\n", "example/three\n        owner: x\n", "unknown key owner"),
+            ("name: second", "name: -second", "does not match"),
+            ("  - name: first\n    store:", "  - store:", "name is required"),
+            ("    store: google-play\n", "", "store is required"),
+            ("    service_account: publisher@first.iam.gserviceaccount.com\n", "",
+             "service_account is required"),
+            ("    workload_identity_provider: projects/1/", "    #",
+             "workload_identity_provider is required"),
+            ("repository: example/three", "repository: three", "does not match"),
+            ("repository: example/three\n        ", "", "repository is required"),
+            ("[org.example.three]", "[three]", "does not match"),
+            ("name: second", "name: first", "two store accounts are named first"),
+            ("publisher@second", "publisher@first", "two store accounts have the service account"),
+            ("store: google-play", "store: app-store", "must be google-play"),
+            ("publisher@first.iam.gserviceaccount.com", "ada@example.com", "does not match"),
+            ("projects/2/", "projects/two/", "does not match"),
+            ("example/three", "EXAMPLE/one", "example/one is listed twice"),
+            ("[org.example.three]", "[org.example.one]", "org.example.one is listed twice"),
+            ("[org.example.three]", "org.example.three", "must be a list"),
+            (ACCOUNTS[ACCOUNTS.index("    repositories:"):ACCOUNTS.index("  - name: second")],
+             "    repositories: example/one\n", "repositories: must be a list"),
+            (ACCOUNTS, "store_accounts: [" + "{}," * 11 + "]", "at most 10"),
+        ):
+            with self.subTest(new=new[:60]):
+                self.assertIn(old, ACCOUNTS)
+                with self.assertRaisesRegex(storekeeper.Failure, message):
+                    storekeeper.parse(ACCOUNTS.replace(old, new, 1))
+
+
 class ParseTest(unittest.TestCase):
     def refused(self, old, new, message):
         self.assertIn(old, GOOD)
