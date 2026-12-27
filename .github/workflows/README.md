@@ -703,7 +703,7 @@ variables: `TS_STOREKEEPER_OAUTH_CLIENT_ID`, `TS_STOREKEEPER_AUDIENCE`, `STOREKE
 |---|---|---|---|
 | `declare` | `ubuntu-latest` | signing runs | sends the storekeeper file to the service |
 | `plan` | `ubuntu-latest` | always | checks the storekeeper file; a refused file builds nothing |
-| `build <name>` | `mkmba-x64` | always | unit tests, then the bundle task |
+| `build <name>` | `mkmba-x64` | always | unit tests, then instrumented tests on an emulator for apps that name a task for them, then the bundle task |
 | `sign <name>` | `mkmba-x64` | signing runs, apps with an `upload_key_version` | signs and writes the mobile build and its record |
 | `report` | `ubuntu-latest` | signing runs, whatever happened before | sends each app's result to the service |
 
@@ -714,7 +714,7 @@ service is down, re-run the failed jobs.
 ## What the build is given
 
 The workflow runs `./gradlew` in `app_source.path`, so the Gradle wrapper must be committed there. It runs the
-unit-test task and then the bundle task, each with:
+unit-test task, then the instrumented-test task if the app names one, then the bundle task, each with:
 
 | Gradle project property | Value |
 |---|---|
@@ -739,6 +739,23 @@ whose application ID or version code differs from what the build was given.
 
 No Gradle or SDK cache is used.
 
+### Instrumented tests
+
+For a mobile app with an `instrumented_test_task`, the build starts an Android emulator after the unit tests,
+runs the task with it as the connected device, and stops it before the bundle task. It does so on every
+trigger, pull requests included. The emulator runs `system-images;android-36;default;x86_64` (Android 16,
+no Google APIs) with no window and the default hardware profile.
+
+The app's build fails, and nothing is signed, if a test fails or if the emulator exits early or has not booted
+within 5 minutes. In the second case the log shows the emulator's own output.
+
+So that the task works, the Gradle build must:
+
+- name a task that runs on a connected device, such as `connectedDebugAndroidTest`, not a Gradle managed
+  device task, which needs its own system image;
+- set `testInstrumentationRunner`, and have the runner's library as an `androidTestImplementation` dependency;
+- have a `minSdk` of at most 36, include `x86_64` in any native libraries, and need no Google APIs.
+
 ## Version codes
 
 `run number * 100 + run attempt + version_code_offset`, which must be under 2,100,000,000. A later run or
@@ -758,6 +775,7 @@ mobile_apps:
     android:                              # optional: a mobile app without it is not built
       application_id: org.example.one     # required
       unit_test_task: testReleaseUnitTest # required
+      instrumented_test_task: connectedDebugAndroidTest # optional: run on an emulator
       bundle_task: bundleRelease          # required
       bundle_path: app/build/outputs/bundle/release/app-release.aab  # required, from app_source.path
       upload_key_version: 00000000-0000-4000-8000-000000000000       # optional: without it, not signed
@@ -774,7 +792,7 @@ mobile_apps:
 |---|---|
 | `name` | `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `application_id` | `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`, at most 150 characters |
-| `unit_test_task`, `bundle_task` | `^[A-Za-z0-9:_-]{1,200}$` |
+| `unit_test_task`, `instrumented_test_task`, `bundle_task` | `^[A-Za-z0-9:_-]{1,200}$` |
 | `app_source.path`, `bundle_path` | `^[A-Za-z0-9._/-]{1,300}$`, relative, no `..` or empty segment |
 | `upload_key_version` | a UUID, lower case |
 | `store_account` | `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` |
@@ -783,7 +801,8 @@ mobile_apps:
 
 The file is refused, and nothing is built, for an unknown key, a missing or empty required key, a repeated
 key or mobile app name, or a value that does not match its pattern. It is read with YAML 1.2's types, and
-`gradle_properties` values must be strings: quote numbers and booleans.
+`gradle_properties` values must be strings: quote numbers and booleans. An `instrumented_test_task` with no
+value counts as absent.
 
 # `test-storekeeper.yml`
 

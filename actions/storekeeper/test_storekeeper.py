@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import io
 import json
 import os
@@ -82,6 +83,142 @@ class ParseTest(unittest.TestCase):
         for text in ("a: [", "a: 1\n---\nb: 2", "- a", "", "a: !!bool x", "a: " + "[" * 5000):
             with self.assertRaises(storekeeper.Failure):
                 storekeeper.parse(text)
+
+
+class InstrumentedTestKeyTest(unittest.TestCase):
+    def task(self, written):
+        line = f"      instrumented_test_task:{written}\n      bundle_task:"
+        return storekeeper.parse(GOOD.replace("      bundle_task:", line))[0]["instrumented_test_task"]
+
+    def test_accepted_or_absent(self):
+        self.assertEqual("", storekeeper.parse(GOOD)[0]["instrumented_test_task"])
+        self.assertEqual(":app:connectedDebugAndroidTest",
+                         self.task(" :app:connectedDebugAndroidTest"))
+        self.assertEqual("a" * 200, self.task(" " + "a" * 200))
+        for null in ("", " ~", " null"):
+            self.assertEqual("", self.task(null))
+
+    def test_refused(self):
+        for value in ('""', "1", "true", "[]", "[a]", "{}", "test; rm", '"a\\n"', "a" * 201):
+            with self.subTest(value), self.assertRaisesRegex(
+                    storekeeper.Failure, "instrumented_test_task: does not match"):
+                self.task(" " + value)
+
+
+class BuildTest(unittest.TestCase):
+    """The build command, with stand-ins for Gradle and the Android tools."""
+
+    APP = {"name": "one", "path": "app", "application_id": "org.example.one",
+           "unit_test_task": "unit", "instrumented_test_task": "instrumented",
+           "bundle_task": "bundle", "bundle_path": "out.aab", "gradle_properties": {},
+           "version_code_offset": 0}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+        self.log = os.path.join(self.root, "calls")
+        os.makedirs(os.path.join(self.root, "workspace", "app"))
+        os.makedirs(os.path.join(self.root, "bin"))
+        self.script("workspace/app/gradlew",
+                    'echo "gradle $*" >> "$CALLS"\n'
+                    '! kill -0 "$(cat "$CALLS.pid" 2>/dev/null)" 2>/dev/null '
+                    '|| echo "$1" >> "$CALLS.alive"\n'
+                    '[ "$1" != "$FAIL_TASK" ] || exit 1\n'
+                    '[ "$1" != bundle ] || echo x > out.aab\n')
+        self.script("bin/avdmanager", 'echo "avdmanager $ANDROID_AVD_HOME" >> "$CALLS"\n')
+        # Not booted before the stand-in emulator has recorded itself.
+        self.script("bin/adb",
+                    'echo "$*" >> "$CALLS.adb"\n'
+                    'case "$*" in *getprop*) [ ! -f "$CALLS.pid" ] || echo "$BOOTED";; esac\n')
+        self.script("bin/emulator",
+                    'echo "emulator $$ $*" >> "$CALLS"\n'
+                    'echo "stand-in emulator log"\n'
+                    'echo $$ > "$CALLS.pid"\n'
+                    '[ -z "$EMULATOR_EXITS" ] || exit 3\n'
+                    'exec sleep 60\n')
+        for patcher in (
+            mock.patch.dict(os.environ, {
+                "PATH": f"{self.root}/bin:{os.environ['PATH']}", "CALLS": self.log,
+                "BOOTED": "1", "FAIL_TASK": "", "EMULATOR_EXITS": "",
+                "RUNNER_TEMP": f"{self.root}/temp", "GITHUB_WORKSPACE": f"{self.root}/workspace",
+                "GITHUB_RUN_NUMBER": "412", "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_STEP_SUMMARY": f"{self.root}/summary"}),
+            mock.patch.object(storekeeper, "BOOT_POLL", 0.05),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def script(self, path, body):
+        path = os.path.join(self.root, path)
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+
+    def build(self, **app):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"SK_APP": json.dumps({**self.APP, **app})}), \
+                contextlib.redirect_stdout(output):
+            try:
+                storekeeper.build()
+                failure = None
+            except storekeeper.Failure as error:
+                failure = str(error)
+        with open(self.log) as handle:
+            calls = [line.split() for line in handle]
+        # Whatever happened, no emulator is left running.
+        for call in calls:
+            if call[0] == "emulator":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(call[1]), 0)
+        return failure, calls, output.getvalue()
+
+    def steps(self, calls):
+        return [call[1] if call[0] == "gradle" else call[0] for call in calls]
+
+    def test_order_and_properties(self):
+        failure, calls, _ = self.build()
+        self.assertIsNone(failure)
+        self.assertEqual(["unit", "avdmanager", "emulator", "instrumented", "bundle"],
+                         self.steps(calls))
+        gradle = [call[2:] for call in calls if call[0] == "gradle"]
+        self.assertEqual([gradle[0]] * 3, gradle)
+        self.assertEqual(f"{self.root}/temp/storekeeper/avd", calls[1][1])
+        self.assertIn("-no-window", calls[2])
+        self.assertEqual("on", calls[2][calls[2].index("-accel") + 1])
+        # The emulator ran during the instrumented tests only: not during the bundle task.
+        with open(f"{self.log}.alive") as handle:
+            self.assertEqual(["instrumented"], handle.read().split())
+        with open(f"{self.log}.adb") as handle:
+            self.assertEqual("kill-server", handle.read().splitlines()[-1])
+        self.assertEqual("built", storekeeper.read_states()["one"]["result"])
+
+    def test_no_emulator_without_the_task(self):
+        failure, calls, _ = self.build(instrumented_test_task="")
+        self.assertIsNone(failure)
+        self.assertEqual(["unit", "bundle"], self.steps(calls))
+
+    def test_failing_instrumented_test(self):
+        with mock.patch.dict(os.environ, {"FAIL_TASK": "instrumented"}):
+            failure, calls, _ = self.build()
+        self.assertEqual("instrumented tests: Gradle task instrumented of one failed", failure)
+        self.assertNotIn("bundle", self.steps(calls))
+        self.assertEqual({}, storekeeper.read_states())
+
+    def test_emulator_that_exits(self):
+        with mock.patch.dict(os.environ, {"EMULATOR_EXITS": "1", "BOOTED": ""}):
+            failure, calls, output = self.build()
+        self.assertIn("emulator for one did not boot: it exited with status 3", failure)
+        self.assertIn("stand-in emulator log", output)
+        self.assertEqual(["unit", "avdmanager", "emulator"], self.steps(calls))
+
+    def test_emulator_that_never_boots(self):
+        with mock.patch.dict(os.environ, {"BOOTED": ""}), \
+                mock.patch.object(storekeeper, "BOOT_TIMEOUT", 1):
+            failure, calls, output = self.build()
+        self.assertIn("did not boot: it had not booted after 1 seconds", failure)
+        self.assertIn("stand-in emulator log", output)
+        self.assertEqual(["unit", "avdmanager", "emulator"], self.steps(calls))
 
 
 class VersionCodeTest(unittest.TestCase):
