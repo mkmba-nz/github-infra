@@ -42,7 +42,7 @@ on:
         type: string
         default: ''
       put-version:
-        description: "Passed to deploy-to-ecs.yml: whether to write the image tag parameter."
+        description: "[deprecated] ignored; still declared so that callers passing it keep working."
         required: false
         type: boolean
         default: true
@@ -91,4 +91,3 @@ jobs:
       repo-name: ${{ inputs.repo-name }}
       task-family: ${{ inputs.task-family }}
       service-name: ${{ inputs.service-name }}
-      put-version: ${{ inputs.put-version }}
