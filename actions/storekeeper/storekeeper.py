@@ -636,6 +636,20 @@ def emulator(name):
                            stderr=subprocess.DEVNULL, timeout=30)
 
 
+def generate_wrapper(app, project):
+    """Runs the app source's bootstrap.sh when it does not commit the Gradle wrapper."""
+    gradlew = os.path.join(project, "gradlew")
+    if os.path.isfile(gradlew):
+        return
+    where = f"{app['path']} of {app['name']}"
+    if not os.path.isfile(os.path.join(project, "bootstrap.sh")):
+        raise Failure(f"{where} has neither gradlew nor bootstrap.sh")
+    if subprocess.run(["bash", "./bootstrap.sh"], cwd=project).returncode:
+        raise Failure(f"bootstrap.sh in {where} failed")
+    if not os.path.isfile(gradlew):
+        raise Failure(f"bootstrap.sh in {where} left no gradlew")
+
+
 def build():
     app = json.loads(env("SK_APP"))
     attempt = int(env("GITHUB_RUN_ATTEMPT"))
@@ -655,6 +669,7 @@ def build():
                           cwd=project).returncode:
             raise Failure(f"{what} {task} of {app['name']} failed")
 
+    generate_wrapper(app, project)
     gradle(app["unit_test_task"])
     if app.get("instrumented_test_task"):
         with emulator(app["name"]):

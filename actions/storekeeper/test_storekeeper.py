@@ -203,6 +203,7 @@ class BuildTest(unittest.TestCase):
         self.log = os.path.join(self.root, "calls")
         os.makedirs(os.path.join(self.root, "workspace", "app"))
         os.makedirs(os.path.join(self.root, "bin"))
+        open(self.log, "w").close()
         self.script("workspace/app/gradlew",
                     'echo "gradle $*" >> "$CALLS"\n'
                     '! kill -0 "$(cat "$CALLS.pid" 2>/dev/null)" 2>/dev/null '
@@ -258,6 +259,47 @@ class BuildTest(unittest.TestCase):
 
     def steps(self, calls):
         return [call[1] if call[0] == "gradle" else call[0] for call in calls]
+
+    def bootstrap(self, body):
+        """A bootstrap.sh in place of the committed wrapper, which it can restore."""
+        project = os.path.join(self.root, "workspace", "app")
+        os.rename(os.path.join(project, "gradlew"), os.path.join(project, "wrapper"))
+        # Not executable, and only bash gets past its first line.
+        self.script("workspace/app/bootstrap.sh",
+                    '[[ $BASH_VERSION ]] || exit 9\necho bootstrap >> "$CALLS"\n' + body)
+        os.chmod(os.path.join(project, "bootstrap.sh"), 0o644)
+
+    def test_committed_wrapper_is_not_bootstrapped(self):
+        self.script("workspace/app/bootstrap.sh", 'echo bootstrap >> "$CALLS"\nexit 1\n')
+        failure, calls, _ = self.build(instrumented_test_task="")
+        self.assertIsNone(failure)
+        self.assertEqual(["unit", "bundle"], self.steps(calls))
+
+    def test_bootstrap_generates_the_wrapper(self):
+        self.bootstrap("mv wrapper gradlew\n")
+        failure, calls, _ = self.build()
+        self.assertIsNone(failure)
+        self.assertEqual(["bootstrap", "unit", "avdmanager", "emulator", "instrumented", "bundle"],
+                         self.steps(calls))
+
+    def test_failing_bootstrap(self):
+        # Fails even though it left a wrapper behind.
+        self.bootstrap("mv wrapper gradlew\nexit 1\n")
+        failure, calls, _ = self.build()
+        self.assertEqual("bootstrap.sh in app of one failed", failure)
+        self.assertEqual(["bootstrap"], self.steps(calls))
+
+    def test_bootstrap_that_leaves_no_wrapper(self):
+        self.bootstrap("")
+        failure, calls, _ = self.build()
+        self.assertEqual("bootstrap.sh in app of one left no gradlew", failure)
+        self.assertEqual(["bootstrap"], self.steps(calls))
+
+    def test_neither_wrapper_nor_bootstrap(self):
+        os.remove(os.path.join(self.root, "workspace", "app", "gradlew"))
+        failure, calls, _ = self.build()
+        self.assertEqual("app of one has neither gradlew nor bootstrap.sh", failure)
+        self.assertEqual([], calls)
 
     def test_order_and_properties(self):
         failure, calls, _ = self.build()

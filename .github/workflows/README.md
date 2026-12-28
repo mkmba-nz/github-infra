@@ -736,8 +736,14 @@ job reported and was given, then writes two objects to the mobile builds bucket,
 
 ## What the build is given
 
-The workflow runs `./gradlew` in `app_source.path`, so the Gradle wrapper must be committed there. It runs the
-unit-test task, then the instrumented-test task if the app names one, then the bundle task, each with:
+The workflow runs `./gradlew` in `app_source.path`. Either commit the Gradle wrapper there, or commit a
+`bootstrap.sh` that generates it: `gradlew` and `gradle/wrapper/`, from a pinned Gradle release whose SHA-256 the
+script checks. When there is no `gradlew`, the build first runs `bash ./bootstrap.sh` there, and
+the app's build fails if the script fails or leaves no `gradlew`, or if there is no `bootstrap.sh` either.
+`bootstrap.sh` runs in the build job only, like the rest of the app source's code.
+
+The build runs the unit-test task, then the instrumented-test task if the app names one, then the bundle task,
+each with:
 
 | Gradle project property | Value |
 |---|---|
