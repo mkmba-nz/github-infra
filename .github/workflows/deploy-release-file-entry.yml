@@ -45,7 +45,7 @@ on:
         type: string
         default: ''
       put-version:
-        description: "Passed to deploy-to-ecs.yml: whether to write the image tag parameter."
+        description: "[deprecated] ignored; still declared so that callers passing it keep working."
         required: false
         type: boolean
         default: true
@@ -87,7 +87,5 @@ jobs:
       repo-name: ${{ inputs.repo-name }}
       task-family: ${{ inputs.task-family }}
       service-name: ${{ inputs.service-name }}
-      put-version: ${{ inputs.put-version }}
-      # The run's own commit is the merge that changed the file, which has no image. When put-version
-      # is true, the image tag parameter is also written with the entry's revision.
+      # The run's own commit is the merge that changed the file, which has no image.
       image-tag: ${{ needs.entry.outputs.revision }}

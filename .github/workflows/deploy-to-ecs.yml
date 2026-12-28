@@ -52,11 +52,11 @@ on:
       parameter-prefix:
         required: false
         type: string
-        description: "prefix of SSM parameter to update; if blank task-family will be used."
+        description: "[deprecated] ignored; still declared so that callers passing it keep working."
       put-version:
         required: false
         type: boolean
-        description: "whether to store the new version into SSM"
+        description: "[deprecated] ignored; still declared so that callers passing it keep working."
         default: true
       deployed-to-env:
         required: false
@@ -167,14 +167,10 @@ jobs:
           exit 1
         fi
 
-        # primary family (first entry, family part only) used for SSM defaulting
-        primary=$(printf '%s\n' "${list}" | head -n1 | cut -d: -f1)
-
         {
           echo "list<<EOF"
           printf '%s\n' "${list}"
           echo "EOF"
-          echo "primary=${primary}"
         } >> "$GITHUB_OUTPUT"
 
     - name: fetch, render & deploy task definitions
@@ -229,13 +225,6 @@ jobs:
 
           echo "::endgroup::"
         done <<< "$FAMILIES"
-
-    - name: store updated image version in SSM
-      if: ${{ inputs.put-version }}
-      env:
-        IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
-      run: |
-        aws ssm put-parameter --name /${{ inputs.parameter-prefix != '' && inputs.parameter-prefix || steps.families.outputs.primary }}/image_tag --type String --value "$IMAGE_TAG" --overwrite
 
     # TODO: make this work with cross-account registries (role assumption!)
     - name: add deployment tag to image in ECR as a docker tag
