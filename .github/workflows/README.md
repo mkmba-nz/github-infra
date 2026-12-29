@@ -11,7 +11,7 @@ and skips before any checkout when it could not.
 | Mode (input)     | What it does |
 |------------------|--------------|
 | `auto` (default) | Decides from new info (see "Decision rule" below). Also handles an @-mention by a member as a forced review with the comment as instructions. |
-| `requested`      | Legacy, obsolete. The old second-file path (`review-agent-rereview.yml`): always runs, embeds the triggering comment body as reviewer special instructions. Existing callers keep working until removed. |
+| `requested`      | Legacy, obsolete. The old second-file path (`review-agent-rereview.yml`): always runs (except as the [base branch check](#decision-rule) says), embeds the triggering comment body as reviewer special instructions. Existing callers keep working until removed. |
 
 The concurrency group is `pr-review-<number>`. A new commit (`pull_request`
 event) cancels an in-flight review. Comment events never cancel one: they
@@ -190,7 +190,7 @@ Three consequences worth knowing:
 The commands themselves are documented in the action's
 [README](../../actions/review-threads/README.md).
 
-## Decision rule (auto mode only)
+## Decision rule
 
 Definitions:
 
@@ -204,7 +204,15 @@ Definitions:
   never reviewed. (GitHub cannot make an App a requested reviewer, so review
   request state cannot express "the bot still owes a verdict".)
 
-Decision, in order:
+**Base branch check.** Before any rule below, and before any checkout, an
+`issue_comment` event on a pull request whose base branch is not the
+repository's default branch is skipped. There are no exceptions: it applies to
+a member's @-mention and to legacy `requested` mode too. GitHub runs such an
+event on the default branch, with that branch's OIDC identity and Actions cache
+scope. `pull_request`, `pull_request_review` and `pull_request_review_comment`
+events are unaffected. If the event names no default branch, the job fails.
+
+Decision, in order (`auto` mode only):
 
 1. **PR is not open** -> skip.
 2. **A member @-mentions `@review-agent` or `@mkmba-review-agent` in a
@@ -239,8 +247,8 @@ does not, and treating that as "no prior review" is what silently disabled the
 dedupe entirely for the workflow's first year. Re-run the job to recover from
 a transient failure. Every skip logs a `::notice::` naming the reason.
 
-In legacy `requested` mode none of the above applies - the workflow always
-proceeds to the review step.
+In legacy `requested` mode only the base branch check and the fetch of the PR
+apply - otherwise the workflow always proceeds to the review step.
 
 # `build-and-push.yml`
 

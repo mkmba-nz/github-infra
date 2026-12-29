@@ -12,8 +12,9 @@ on:
       mode:
         description: |
           'auto' (default): decide from new info (see the decision rule).
-          'requested': legacy; human-initiated re-review that skips checks and
-          embeds the triggering comment body as reviewer special instructions.
+          'requested': legacy; human-initiated re-review that skips checks
+          (except the base branch check) and embeds the triggering comment
+          body as reviewer special instructions.
           Obsolete - an @-mention is handled in 'auto' mode.
         required: false
         type: string
@@ -65,6 +66,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EVENT_BODY: ${{ github.event.comment.body || github.event.review.body }}
           EVENT_ASSOC: ${{ github.event.comment.author_association || github.event.review.author_association }}
           EVENT_SENDER_TYPE: ${{ github.event.sender.type }}
@@ -80,7 +82,23 @@ jobs:
           fi
           jq '.' <<<"$PR" > "$RUNNER_TEMP/pr.json"
           emit "head_sha=$(jq -r '.headRefOid' <<<"$PR")"
-          emit "base_ref=$(jq -r '.baseRefName' <<<"$PR")"
+          BASE_REF=$(jq -r '.baseRefName' <<<"$PR")
+          emit "base_ref=$BASE_REF"
+
+          # An issue_comment run has the default branch's identity and cache
+          # scope whatever the PR's base, so it must not review a PR aimed at
+          # another branch. Ahead of every decision=run exit.
+          if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            if [[ -z "$DEFAULT_BRANCH" ]]; then
+              echo "::error::The event names no default branch - unable to tell whether PR #$PR_NUMBER is aimed at it"
+              exit 1
+            fi
+            if [[ "$BASE_REF" != "$DEFAULT_BRANCH" ]]; then
+              emit "decision=skip"
+              echo "::notice::Skipping - a comment on a PR whose base branch is $BASE_REF, not the default branch $DEFAULT_BRANCH, is not reviewed"
+              exit 0
+            fi
+          fi
 
           LAST_BOT_REVIEW=$(jq -r --arg bot "$BOT_SLUG" '
             [.reviews[] | select(.author.login == $bot and .submittedAt != null) | .submittedAt]
