@@ -258,7 +258,7 @@ BuildKit provenance attestation (the action default) and an SPDX SBOM
 attestation.
 
 AWS credentials come from an OIDC role assumption (`role-to-assume`), so the
-consumer needs no static AWS keys. Where layers are cached depends on the
+consumer needs no static AWS keys. Whether layers are cached depends on the
 runner; see [Layer cache](#layer-cache).
 
 ## Runner choice
@@ -284,8 +284,14 @@ have.
 
 | Runner        | Layer cache |
 |---------------|-------------|
-| GitHub-hosted | GitHub Actions cache (`type=gha`), scoped by `repo-name` |
+| GitHub-hosted | None |
 | Self-hosted   | S3 (`type=s3`), named by `repo-name` |
+
+A GitHub-hosted build neither reads nor writes a layer cache, so every step
+runs again. Do not give it the GitHub Actions cache (`type=gha`): jobs on the
+default branch started by events such as `push` or `schedule` share one writable
+cache there, so a build would use layers that any of those jobs, or the code
+they run, could have planted.
 
 On a self-hosted runner the workflow only selects the S3 cache. The runner image
 supplies its configuration and credentials, and decides whether a build gets a
@@ -305,7 +311,7 @@ secret explicitly is rejected as an undefined input.
 | `role-to-assume` | yes      | -               | ARN of the IAM role to assume via OIDC for the ECR push                     |
 | `region`         | yes      | -               | AWS region of the target registry                                           |
 | `registries`     | no       | (none)          | Registry IDs to log in to; unset means the credentials' own account         |
-| `repo-name`      | yes      | -               | ECR repository name; also the layer-cache scope                             |
+| `repo-name`      | yes      | -               | ECR repository name; also names the S3 layer cache                          |
 | `context`        | yes      | -               | Docker build context path                                                   |
 | `file`           | no       | (none)          | Path to the Dockerfile relative to the workspace root; unset builds `<context>/Dockerfile` |
 | `target`         | no       | (none)          | Build stage to stop at; unset builds the final stage                        |
@@ -352,9 +358,10 @@ jobs:
 ## Building a Go image
 
 Every image holding a Go binary is built one way, bar the
-[exceptions](#exceptions) below: in Docker, with the layer cache as its only
-cache. Copy this Dockerfile and change the names, the Go version and the
-runtime stage:
+[exceptions](#exceptions) below: in Docker, with the
+[layer cache](#layer-cache), where the runner has one, as its only cache.
+Copy this Dockerfile and change the names, the Go version and the runtime
+stage:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -405,8 +412,9 @@ which would capture any `GITHUB_PAT` value a caller passes via `inputs.build-arg
   downloads them again, which fails for a private module because the build
   `RUN` has no credential.
 - **The build cache mount is cold every CI run and nothing depends on it**: it
-  exists only to keep compiled objects out of the builder layer that the
-  workflow's `cache-to` (`mode=max`) exports to the [layer cache](#layer-cache).
+  exists only to keep compiled objects out of the builder layer, which on a
+  self-hosted runner the workflow's `cache-to` (`mode=max`) exports to the
+  [layer cache](#layer-cache).
 - The official `golang` image sets `GOTOOLCHAIN=local` — do not unset it — so a
   `go.mod` requiring a newer Go than the `FROM` tag fails at the download step
   (and whoever raises the `go` directive raises the tag in the same change)
@@ -454,9 +462,10 @@ These do not follow the template:
 In a correct run, the build step's log shows no `go: downloading` lines under
 `go build` (every module came from the download layer). The run that proves it
 is one where the `go mod download` step is reported `CACHED` but `go build`
-still runs. The clean-checkout check
-is the local build from [Outside CI](#outside-ci), run from a fresh clone
-(without the `--secret` for a repository that fetches no private module):
+still runs, which needs a [layer cache](#layer-cache): in CI, only a
+self-hosted build that gets one can show it. The clean-checkout check is the
+local build from [Outside CI](#outside-ci), run from a fresh clone (without the
+`--secret` for a repository that fetches no private module):
 
 ```bash
 docker build --secret id=github_token,env=GITHUB_PAT -t my-service .
@@ -499,20 +508,21 @@ exactly as the `go mod download` step of the
 
 - **Do not use `git config --global` to install the rewrite.** That writes the
   token in cleartext to `/root/.gitconfig`, which is part of the layer's
-  filesystem — and this workflow's `cache-to` (`mode=max`) exports that layer
-  to the [layer cache](#layer-cache), where anyone who can read the cache can
-  recover it. Mounting the secret and then doing `git config --global` closes
-  nothing.
+  filesystem — and on a self-hosted runner this workflow's `cache-to`
+  (`mode=max`) exports that layer to the [layer cache](#layer-cache), where
+  anyone who can read the cache can recover it. If the layer is part of the
+  final image, anyone who can pull the image can recover it too. Mounting the
+  secret and then doing `git config --global` closes nothing.
 - **The workspace checkout holds no git credential.** The workflow checks out
   with `persist-credentials: false`, so the
   `http."https://github.com/".extraheader` carrying the job's `GITHUB_TOKEN` is
   removed before the checkout step finishes, not left in `.git/config` for the
   rest of the job. Without that, a build context including `.git` (as a Go build
   needs, to stamp VCS info) copies the token into a layer — exported to the
-  layer cache by the route above, and into the pushed image too where the copy
-  lands in the final stage. So a `git` operation inside the build inherits no
-  credential from the copied work tree: every authenticated fetch must use the
-  `github_token` secret above.
+  layer cache by the route above where there is one, and into the pushed image
+  too where the copy lands in the final stage. So a `git` operation inside the
+  build inherits no credential from the copied work tree: every authenticated
+  fetch must use the `github_token` secret above.
 - The `GIT_CONFIG_*` assignments are shell-local, not `ENV`, so they are not
   recorded in the image config either. Settings that carry no credential (say
   `safe.directory`) are still fine as an ordinary `git config --global`.

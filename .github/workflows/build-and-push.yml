@@ -61,9 +61,9 @@ jobs:
     steps:
       # persist-credentials: false keeps the job's GITHUB_TOKEN out of the
       # workspace .git/config, which a build context that includes .git would
-      # otherwise copy into a layer the cache-to below exports. Nothing after
-      # this step needs the git credential. See the README section "Fetching
-      # private modules".
+      # otherwise copy into a layer, which the pushed image or the cache-to below
+      # can carry off the runner. Nothing after this step needs the git
+      # credential. See the README section "Fetching private modules".
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -125,10 +125,11 @@ jobs:
           context: ${{ inputs.context }}
           file: ${{ inputs.file }}
           target: ${{ inputs.target }}
-          # A self-hosted runner's image supplies the rest of the S3 cache
-          # configuration and credentials.
-          cache-from: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0}', inputs.repo-name) || format('type=gha,scope={0}', inputs.repo-name) }}
-          cache-to: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0},mode=max', inputs.repo-name) || format('type=gha,mode=max,scope={0}', inputs.repo-name) }}
+          # GitHub-hosted runners get no layer cache: see the README section "Layer
+          # cache" before adding one. A self-hosted runner's image supplies the rest
+          # of the S3 cache configuration and credentials.
+          cache-from: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0}', inputs.repo-name) || '' }}
+          cache-to: ${{ runner.environment == 'self-hosted' && format('type=s3,name={0},mode=max', inputs.repo-name) || '' }}
           platforms: ${{ inputs.platforms }}
           # With private-modules, inject a read-only GitHub credential so private go modules can be fetched
           # during builds. Use this channel: BuildKit mounts a secret only for the RUN
