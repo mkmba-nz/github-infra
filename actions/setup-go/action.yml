@@ -33,6 +33,28 @@ inputs:
 runs:
   using: composite
   steps:
+    # go-version, beside this file, is the organisation's default Go version.
+    # Builds outside GitHub Actions can read it too, so keep its path and format.
+    - name: Read default Go version
+      id: default-version
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        FILE="${GITHUB_ACTION_PATH:?is unset - cannot locate go-version}/go-version"
+        if [ ! -f "$FILE" ]; then
+          echo "::error::${FILE} is missing - it sets the default Go version"
+          exit 1
+        fi
+
+        VERSION="$(cat "$FILE")"
+        if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::${FILE} must contain one MAJOR.MINOR Go version (got '${VERSION}')"
+          exit 1
+        fi
+
+        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
     - name: Extract Go version from Dockerfile
       if: inputs.dockerfile != ''
       id: extract-version
@@ -59,8 +81,8 @@ runs:
     - name: Setup Go
       uses: actions/setup-go@v5
       with:
-        # If neither go-version nor dockerfile is provided, use a default production go version.
-        go-version: ${{ inputs.go-version || steps.extract-version.outputs.extracted_version || '1.27' }}
+        # If neither go-version nor dockerfile is provided, use the default from the go-version file.
+        go-version: ${{ inputs.go-version || steps.extract-version.outputs.extracted_version || steps.default-version.outputs.version }}
         check-latest: true
         cache: ${{ steps.go-sum.outputs.enabled == 'true' }}
         cache-dependency-path: ${{ steps.go-sum.outputs.paths }}
