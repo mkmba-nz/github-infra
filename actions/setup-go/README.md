@@ -10,11 +10,23 @@ Once the action has found a go language version to use, it calls the standard se
 sets GOTOOLCHAIN=local into the environment for later steps so that the installed version is used without any further
 changes.
 
+## Default Go version
+
+[`go-version`](go-version), the file beside this README, is the one place the
+organisation's default Go version is set. To move to a new minor version, change
+it there. Patch releases are picked up automatically: the file names only a
+minor version, and the action installs that minor's newest patch.
+
+Builds outside GitHub Actions can read the same file from
+`https://raw.githubusercontent.com/mkmba-nz/github-infra/main/actions/setup-go/go-version`,
+so keep its path and its format: one `MAJOR.MINOR` line and nothing else, with no
+comments. The action fails if the file is missing or holds anything else.
+
 ## Inputs
 
 | Input | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `go-version` | no | `1.27`, unless `dockerfile` supplies one | Override the default or Dockerfile-extracted Go version. Last resort. |
+| `go-version` | no | the [default Go version](#default-go-version), unless `dockerfile` supplies one | Override the default or Dockerfile-extracted Go version. Last resort. |
 | `dockerfile` | no | none | Path to a Dockerfile; the Go version is taken from its `FROM golang:` line. |
 | `module-prefix` | no | `""`, meaning `github.com/<calling repository's owner>` | Git URL prefix the token may authenticate, e.g. `github.com/example-org`. Vanity module paths resolve to it via go-import metadata. |
 | `goprivate` | no | `mkmba.nz,oncall-optimizer.com` | Module path patterns for `GOPRIVATE`, comma separated and prefix matched. |
